@@ -71,6 +71,45 @@ const DEFAULT_LOCAL_ACCOUNTS = {
       organization: 'FinRegTech ShipYard',
     },
   },
+  'doomsday@gmail.com': {
+    password: 'password123',
+    user: {
+      id: 'usr_advisor_02',
+      user_id: 4,
+      name: 'Robert Downey',
+      full_name: 'Robert Downey',
+      email: 'doomsday@gmail.com',
+      role: 'ADVISOR',
+      platform_role: 'ADVISOR',
+      organization: 'Downey Regulatory Partners',
+    },
+  },
+  'zentom@gmail.com': {
+    password: 'password123',
+    user: {
+      id: 'usr_builder_02',
+      user_id: 5,
+      name: 'Zendaya',
+      full_name: 'Zendaya',
+      email: 'zentom@gmail.com',
+      role: 'BUILDER',
+      platform_role: 'BUILDER',
+      organization: 'FinRegTech ShipYard',
+    },
+  },
+  'amririri@gmail.com': {
+    password: 'password123',
+    user: {
+      id: 'usr_builder_03',
+      user_id: 6,
+      name: 'Amritha',
+      full_name: 'Amritha',
+      email: 'amririri@gmail.com',
+      role: 'BUILDER',
+      platform_role: 'BUILDER',
+      organization: 'FinRegTech ShipYard',
+    },
+  },
 };
 
 /**

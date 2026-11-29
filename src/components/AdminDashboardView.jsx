@@ -42,6 +42,7 @@ import {
   getAdminAdvisorInvitations,
   provisionAdmin,
   getAdminAuditEvents,
+  recordAdminAuditLog,
 } from '../services/adminService';
 
 export default function AdminDashboardView({
@@ -54,6 +55,7 @@ export default function AdminDashboardView({
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isNotificationOpen, setIsNotificationOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState(null);
+  const [selectedUserForDetails, setSelectedUserForDetails] = useState(null);
 
   // Dynamic Admin Profile (DEF-03)
   const adminName = currentUser?.name || 'Administrator';
@@ -434,9 +436,11 @@ export default function AdminDashboardView({
   });
 
   const handleUpdateSourceStatus = (sourceId, newStatus) => {
+    let affectedTitle = sourceId;
     setRegulatorySources((prev) => {
       const updated = prev.map((s) => {
         if (s.id !== sourceId) return s;
+        affectedTitle = s.title || sourceId;
         let badge = 'bg-[#281d11] text-amber-400 border-amber-800/50';
         let dot = 'bg-amber-400';
         if (newStatus === 'Approved') {
@@ -462,6 +466,22 @@ export default function AdminDashboardView({
       } catch (_) {}
       return updated;
     });
+
+    // Record immutable audit event for regulatory governance (REG-03)
+    recordAdminAuditLog({
+      action: `Regulatory Source ${newStatus}`,
+      event_type: 'Regulatory Governance',
+      eventCategory: 'Regulatory Governance',
+      user: adminEmail || 'admin@finregtech.io',
+      actor_email: adminEmail || 'admin@finregtech.io',
+      affectedResource: `Source: ${sourceId} (${affectedTitle})`,
+      description: `Regulatory source ${sourceId} marked as ${newStatus} by platform administrator.`,
+      status: 'SUCCESS',
+      result: 'Success',
+      relevantDetails: `Validation status transitioned to ${newStatus} for "${affectedTitle}".`,
+    });
+    fetchAdminAuditLogsData();
+
     showToast(`Source updated to ${newStatus}`);
   };
 
@@ -761,11 +781,11 @@ export default function AdminDashboardView({
     };
   }, []);
 
-  const totalUsersDisplay = adminStats?.total_users != null ? String(adminStats.total_users).padStart(2, '0') : String(users.length).padStart(2, '0');
-  const activeUsersDisplay = adminStats?.active_users != null ? String(adminStats.active_users).padStart(2, '0') : String(users.filter((u) => u.status === 'Active').length).padStart(2, '0');
-  const totalProjectsDisplay = adminStats?.total_projects != null ? String(adminStats.total_projects).padStart(2, '0') : String(projectsList.length).padStart(2, '0');
+  const totalUsersDisplay = String(Math.max(users.length, adminStats?.total_users || 0)).padStart(2, '0');
+  const activeUsersDisplay = String(Math.max(users.filter((u) => u.status === 'Active').length, adminStats?.active_users || 0)).padStart(2, '0');
+  const totalProjectsDisplay = String(Math.max(projectsList.length, adminStats?.total_projects || 0)).padStart(2, '0');
 
-  // 6 Metric Cards computed dynamically from live platform data (DEF-03)
+  // 6 Metric Cards computed dynamically from live platform data (DEF-03 & ADMIN-04)
   const metricCards = [
     {
       title: 'Total Users',
@@ -780,7 +800,7 @@ export default function AdminDashboardView({
     {
       title: 'Total Projects',
       val: totalProjectsDisplay,
-      subtitle: `${projectsList.filter((p) => p.status !== 'Draft').length} active · ${projectsList.filter((p) => p.status === 'Draft').length} draft`,
+      subtitle: `${projectsList.filter((p) => (p.status || '').toUpperCase() !== 'DRAFT').length} active · ${projectsList.filter((p) => (p.status || '').toUpperCase() === 'DRAFT').length} draft`,
     },
     {
       title: 'Active Advisor Invitations',
@@ -805,10 +825,20 @@ export default function AdminDashboardView({
     text: `${u.name} · ${u.role}`,
   }));
 
+  const activeProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'ACTIVE' || (p.status || '').toUpperCase() === 'IN PROGRESS'
+  ).length;
+  const underReviewProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'UNDER REVIEW'
+  ).length;
+  const draftProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'DRAFT' || (p.status || '').toUpperCase() === 'COMPLETED'
+  ).length;
+
   const projectStatusOverview = [
-    { count: String(projectsList.filter((p) => p.status === 'In Progress').length).padStart(2, '0'), label: 'Active projects' },
-    { count: String(projectsList.filter((p) => p.status === 'Under Review').length).padStart(2, '0'), label: 'Under review' },
-    { count: String(projectsList.filter((p) => p.status === 'Draft' || p.status === 'Completed').length).padStart(2, '0'), label: 'Draft / Completed' },
+    { count: String(activeProjCount).padStart(2, '0'), label: 'Active projects' },
+    { count: String(underReviewProjCount).padStart(2, '0'), label: 'Under review' },
+    { count: String(draftProjCount).padStart(2, '0'), label: 'Draft / Completed' },
   ];
 
   return (
@@ -1507,7 +1537,7 @@ export default function AdminDashboardView({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => showToast(`Viewing profile details for ${user.name}`)}
+                                onClick={() => setSelectedUserForDetails(user)}
                                 className="text-xs sm:text-sm font-semibold text-slate-300 hover:text-white transition-colors cursor-pointer"
                               >
                                 View Details
@@ -1961,9 +1991,22 @@ export default function AdminDashboardView({
                               {src.applicability}
                             </p>
                             {src.documentName && (
-                              <p className="text-[10px] text-amber-400/80 font-mono mt-0.5 flex items-center gap-1">
-                                <span>📄</span> {src.documentName}
-                              </p>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (src.officialUrl) {
+                                    window.open(src.officialUrl, '_blank', 'noopener,noreferrer');
+                                  } else {
+                                    setInspectingSource(src);
+                                  }
+                                }}
+                                className="text-[10px] text-amber-400 hover:text-amber-300 font-mono mt-0.5 flex items-center gap-1 cursor-pointer transition-colors"
+                                title="Click to open official rulebook document"
+                              >
+                                <span>📄</span>
+                                <span className="underline underline-offset-2">{src.documentName}</span>
+                              </button>
                             )}
                           </td>
                           <td className="py-4 px-6 text-slate-300 whitespace-nowrap">
@@ -3098,11 +3141,32 @@ export default function AdminDashboardView({
             )}
 
             {inspectingSource.documentName && (
-              <div className="border-t border-slate-800/80 pt-3">
-                <span className="text-slate-500 block text-[11px] font-medium">Document / PDF Reference</span>
-                <span className="text-xs text-slate-300 font-mono block mt-0.5">
-                  📄 {inspectingSource.documentName}
-                </span>
+              <div className="border-t border-slate-800/80 pt-3 flex items-center justify-between">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-500 block text-[11px] font-medium">Document Reference</span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                      Rulebook Attachment
+                    </span>
+                  </div>
+                  <span className="text-xs text-slate-200 font-mono block mt-1">
+                    📄 {inspectingSource.documentName}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (inspectingSource.officialUrl) {
+                      window.open(inspectingSource.officialUrl, '_blank', 'noopener,noreferrer');
+                    } else {
+                      showToast(`Opening document ${inspectingSource.documentName}`);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Open Document</span>
+                </button>
               </div>
             )}
 
@@ -3137,6 +3201,114 @@ export default function AdminDashboardView({
                 type="button"
                 onClick={() => setInspectingSource(null)}
                 className="px-4 py-2 rounded-md text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* USER DETAILS INSPECTION MODAL (ADMIN-02) */}
+      {selectedUserForDetails && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn text-left">
+          <div className="bg-[#16181f] border border-slate-700/80 rounded-2xl w-full max-w-lg shadow-2xl p-6 sm:p-7 relative space-y-5 animate-scaleIn">
+            {/* Modal Header */}
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center font-bold text-sm">
+                  {selectedUserForDetails.name
+                    .split(' ')
+                    .map((n) => n[0])
+                    .join('')
+                    .slice(0, 2)
+                    .toUpperCase() || 'U'}
+                </div>
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-white">
+                    {selectedUserForDetails.name}
+                  </h3>
+                  <p className="text-xs text-slate-400 font-mono">
+                    {selectedUserForDetails.email}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedUserForDetails(null)}
+                className="text-xs text-slate-400 hover:text-white transition-colors cursor-pointer font-medium"
+              >
+                Close
+              </button>
+            </div>
+
+            {/* Profile Grid */}
+            <div className="grid grid-cols-2 gap-4 text-xs">
+              <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
+                <span className="text-slate-500 block mb-1 font-medium">Assigned Role</span>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border border-amber-800/50 bg-[#281d11] text-amber-400">
+                  {selectedUserForDetails.role}
+                </span>
+              </div>
+              <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
+                <span className="text-slate-500 block mb-1 font-medium">Account Status</span>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                    selectedUserForDetails.status === 'Active'
+                      ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
+                      : 'border-rose-800/80 bg-rose-950/60 text-rose-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      selectedUserForDetails.status === 'Active' ? 'bg-emerald-400' : 'bg-rose-400'
+                    }`}
+                  />
+                  {selectedUserForDetails.status}
+                </span>
+              </div>
+              <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
+                <span className="text-slate-500 block mb-1 font-medium">Registered Date</span>
+                <span className="text-slate-200 font-semibold">{selectedUserForDetails.registered || '29 Nov 2026'}</span>
+              </div>
+              <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
+                <span className="text-slate-500 block mb-1 font-medium">Last Login</span>
+                <span className="text-slate-200 font-semibold">{selectedUserForDetails.lastLogin || 'Today'}</span>
+              </div>
+            </div>
+
+            {/* Permissions / Access Boundary */}
+            <div className="p-3.5 rounded-lg bg-[#111216] border border-slate-800 text-xs space-y-1.5">
+              <span className="text-slate-400 font-semibold block text-[11px] uppercase tracking-wider">
+                Platform Access Boundary
+              </span>
+              <p className="text-slate-300 leading-relaxed">
+                {selectedUserForDetails.role === 'Admin'
+                  ? 'Full administrative governance, user provisioning, role adjustments, regulatory sources, and audit review.'
+                  : selectedUserForDetails.role === 'Advisor'
+                  ? 'Project-scoped advisory workspace, invitation responses, independent regulatory opinion, and evidence review.'
+                  : 'Builder tenant workspace, compliance spec uploading, project management, and advisor invitations.'}
+              </p>
+            </div>
+
+            {/* Modal Actions */}
+            <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetUser = selectedUserForDetails;
+                  setSelectedUserForDetails(null);
+                  setChangingRoleUser(targetUser);
+                  setSelectedNewRole((targetUser.role || 'BUILDER').toUpperCase());
+                }}
+                className="px-3.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Change Role
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedUserForDetails(null)}
+                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
               >
                 Close
               </button>
