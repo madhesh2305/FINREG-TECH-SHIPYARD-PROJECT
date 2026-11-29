@@ -44,6 +44,9 @@ class RegulatorySourceResponse(RegulatorySourceBase):
     reviewed_at: Optional[datetime] = None
     decision: Optional[str] = None
     review_reason: Optional[str] = None
+    has_stored_document: bool = False
+    document_download_url: Optional[str] = None
+    document_storage_status: str = "EXTERNAL_LINK_ONLY"
 
 class RegulatoryRequirementCreate(BaseModel):
     source_id: int = Field(..., description="Approved Regulatory Source ID for provenance linkage")

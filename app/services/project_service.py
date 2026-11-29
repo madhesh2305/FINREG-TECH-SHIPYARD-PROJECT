@@ -276,12 +276,9 @@ def update_project(db: Session, project_id: Union[int, str], request: ProjectUpd
     return project
 
 def get_dashboard_summary(db: Session, user: User) -> DashboardSummary:
-    """Calculate dashboard metrics based only on real authoritative project data."""
-    user_project_ids = [
-        r[0] for r in db.query(ProjectMember.project_id)
-        .filter(ProjectMember.user_id == user.user_id, ProjectMember.member_status == "ACTIVE")
-        .all()
-    ]
+    """Calculate dashboard metrics scoped to the exact projects visible to the user in list_user_projects."""
+    accessible_projects = list_user_projects(db=db, user=user)
+    user_project_ids = [p.project_id for p in accessible_projects]
 
     if not user_project_ids:
         return DashboardSummary(

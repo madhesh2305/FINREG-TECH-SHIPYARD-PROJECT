@@ -1,7 +1,13 @@
 from datetime import datetime, timezone
+import json
+import os
+import uuid
 from typing import Dict, List, Optional, Tuple
+from fastapi import Request
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from app.core.pdf_utils import compute_file_sha256, save_validated_pdf_to_temp
 from app.models.audit import AuditEvent
 from app.models.identity import User
 from app.models.project import Project, ProjectMember
@@ -55,6 +61,150 @@ def jurisdictions_match(project_jurisdiction: Optional[str], source_jurisdiction
     return bool(proj_tokens & src_tokens)
 
 
+def _get_regulatory_upload_base() -> str:
+    env_dir = os.environ.get("REGULATORY_UPLOAD_DIR")
+    if env_dir and env_dir.strip():
+        base_dir = os.path.abspath(env_dir.strip())
+    else:
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads", "regulatory"))
+    os.makedirs(base_dir, exist_ok=True)
+    return base_dir
+
+
+def _get_regulatory_temp_dir() -> str:
+    tmp_dir = os.path.join(_get_regulatory_upload_base(), "_tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    return tmp_dir
+
+
+def get_stored_regulatory_document(source_id: int) -> Optional[dict]:
+    """Return metadata for a persisted PDF attached to a regulatory source, or None when missing."""
+    src_dir = os.path.join(_get_regulatory_upload_base(), str(source_id))
+    manifest_path = os.path.join(src_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return None
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        stored_name = os.path.basename(str(data.get("stored_filename") or ""))
+        if not stored_name:
+            return None
+        file_path = os.path.join(src_dir, stored_name)
+        if not os.path.isfile(file_path):
+            return None
+        data["file_path"] = file_path
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+async def handle_regulatory_document_upload(
+    db: Session,
+    source_id: int,
+    request: Request,
+    actor: User,
+) -> RegulatorySourceResponse:
+    """Validate, persist, and audit an uploaded PDF document for a regulatory source (REG-01)."""
+    source = db.query(RegulatorySource).filter(RegulatorySource.source_id == source_id).first()
+    if not source:
+        raise NotFoundError(f"Regulatory source with ID {source_id} not found")
+
+    tmp_path = None
+    try:
+        tmp_path, clean_filename, file_size, _, page_count = await save_validated_pdf_to_temp(
+            request=request,
+            temp_dir=_get_regulatory_temp_dir(),
+            default_category="REGULATORY_SOURCE",
+        )
+        sha256_hex = compute_file_sha256(tmp_path)
+        src_dir = os.path.join(_get_regulatory_upload_base(), str(source_id))
+        os.makedirs(src_dir, exist_ok=True)
+
+        previous_doc = get_stored_regulatory_document(source_id)
+        stored_name = f"{uuid.uuid4().hex}.pdf"
+        dest_path = os.path.join(src_dir, stored_name)
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+
+        now = datetime.now(timezone.utc)
+        manifest_path = os.path.join(src_dir, "manifest.json")
+        manifest_payload = {
+            "source_id": source_id,
+            "original_filename": clean_filename,
+            "stored_filename": stored_name,
+            "file_size": file_size,
+            "page_count": page_count,
+            "sha256": sha256_hex,
+            "content_type": "application/pdf",
+            "uploaded_by": actor.user_id,
+            "uploaded_at": now.isoformat(),
+        }
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest_payload, fh, indent=2)
+
+        if previous_doc and previous_doc.get("file_path") and previous_doc["file_path"] != dest_path:
+            try:
+                if os.path.isfile(previous_doc["file_path"]):
+                    os.remove(previous_doc["file_path"])
+            except OSError:
+                pass
+
+        source.updated_at = now
+        source_code = f"SRC-{source.source_id:03d}"
+        log_audit_event(
+            db=db,
+            project_id=None,
+            actor_user_id=actor.user_id,
+            event_type="SOURCE_DOCUMENT_UPLOADED",
+            entity_type="REGULATORY_SOURCE",
+            entity_id=source.source_id,
+            event_description=f"Attached PDF '{clean_filename}' ({file_size} bytes) to regulatory source '{source.source_title}' ({source_code})",
+            new_values={
+                "source_code": source_code,
+                "source_title": source.source_title,
+                "document_name": clean_filename,
+                "file_size": file_size,
+                "page_count": page_count,
+                "sha256": sha256_hex,
+            },
+        )
+        db.commit()
+        db.refresh(source)
+        return serialize_regulatory_source(db, source)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def build_regulatory_document_file_response(
+    db: Session,
+    source_id: int,
+    download: bool = False,
+) -> FileResponse:
+    """Return a streaming PDF FileResponse when stored on disk, or raise 404 for reference-only sources."""
+    source = db.query(RegulatorySource).filter(RegulatorySource.source_id == source_id).first()
+    if not source:
+        raise NotFoundError(f"Regulatory source with ID {source_id} not found")
+
+    stored_doc = get_stored_regulatory_document(source_id)
+    if not stored_doc:
+        raise NotFoundError(
+            f"No PDF file is stored in backend storage for regulatory source {source_id}. "
+            "Use the official external URL or upload a source PDF document."
+        )
+
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        path=stored_doc["file_path"],
+        media_type="application/pdf",
+        filename=stored_doc.get("original_filename") or f"SRC-{source_id:03d}.pdf",
+        content_disposition_type=disposition,
+    )
+
+
 def _get_source_lifecycle_map(db: Session, source_ids: List[int]) -> Dict[int, dict]:
     if not source_ids:
         return {}
@@ -73,7 +223,7 @@ def _get_source_lifecycle_map(db: Session, source_ids: List[int]) -> Dict[int, d
             continue
         entry = lifecycle.setdefault(ev.entity_id, {})
         payload = ev.new_values or {}
-        if ev.event_type == "SOURCE_CREATED":
+        if ev.event_type in ("SOURCE_CREATED", "SOURCE_DOCUMENT_UPLOADED"):
             for k in ("source_code", "document_name", "provenance", "section_reference", "applicability_notes", "submitted_by_user_id", "submitted_by_name"):
                 if payload.get(k) is not None:
                     entry[k] = payload[k]
@@ -106,9 +256,17 @@ def serialize_regulatory_source(
     else:
         validation_state = "PENDING_VALIDATION"
 
-    doc_name = meta.get("document_name")
+    stored_doc = get_stored_regulatory_document(source.source_id)
+    has_stored_doc = stored_doc is not None
+    doc_name = stored_doc.get("original_filename") if has_stored_doc else meta.get("document_name")
     if not doc_name and source.source_url and source.source_url.startswith("document://"):
         doc_name = source.source_url[len("document://"):]
+
+    doc_download_url = f"/api/v1/regulatory/sources/{source.source_id}/document" if has_stored_doc else None
+    doc_storage_status = (
+        "STORED" if has_stored_doc
+        else ("REFERENCE_ONLY" if doc_name else "EXTERNAL_LINK_ONLY")
+    )
 
     reviewed_at_val = meta.get("reviewed_at")
     if isinstance(reviewed_at_val, str):
@@ -145,6 +303,9 @@ def serialize_regulatory_source(
         reviewed_at=reviewed_at_val,
         decision=meta.get("decision") or (validation_state if validation_state != "PENDING_VALIDATION" else None),
         review_reason=meta.get("review_reason"),
+        has_stored_document=has_stored_doc,
+        document_download_url=doc_download_url,
+        document_storage_status=doc_storage_status,
     )
 
 
@@ -166,8 +327,6 @@ def list_regulatory_sources(
 ) -> Tuple[List[RegulatorySourceResponse], int]:
     query = db.query(RegulatorySource)
 
-    if jurisdiction:
-        query = query.filter(RegulatorySource.jurisdiction.ilike(f"%{jurisdiction}%"))
     if topic:
         query = query.filter(RegulatorySource.topic.ilike(f"%{topic}%"))
     if search:
@@ -180,6 +339,13 @@ def list_regulatory_sources(
 
     ordered = query.order_by(RegulatorySource.updated_at.desc(), RegulatorySource.source_id.desc()).all()
     serialized = serialize_regulatory_sources(db, ordered)
+    if jurisdiction:
+        jur_l = jurisdiction.strip().lower()
+        serialized = [
+            s for s in serialized
+            if jurisdictions_match(jurisdiction, s.jurisdiction)
+            or jur_l in (s.jurisdiction or "").lower()
+        ]
     if validation_state:
         target = validation_state.upper().strip()
         serialized = [
@@ -325,6 +491,10 @@ def validate_regulatory_source(
             "validation_state": previous.validation_state,
         },
         new_values={
+            "source_code": previous.source_code,
+            "source_title": source.source_title,
+            "issuing_authority": source.issuing_authority,
+            "jurisdiction": source.jurisdiction,
             "validation_status": db_status,
             "validation_state": val_state,
             "decision": canonical_decision,
@@ -611,6 +781,15 @@ def update_project_requirement(
     if request.applicability_status is not None:
         req.applicability_status = request.applicability_status
     if request.requirement_status is not None:
+        if request.requirement_status == "COMPLETED" and req.source_id:
+            linked_source = db.query(RegulatorySource).filter(RegulatorySource.source_id == req.source_id).first()
+            if linked_source:
+                ser_source = serialize_regulatory_source(db, linked_source)
+                if linked_source.validation_status != "VALIDATED" or ser_source.validation_state != "APPROVED":
+                    raise ValidationError(
+                        f"Cannot mark requirement '{req.requirement_code}' COMPLETED while regulatory source "
+                        f"'{linked_source.source_title}' has status '{ser_source.validation_state}'."
+                    )
         req.requirement_status = request.requirement_status
 
     req.updated_at = datetime.now(timezone.utc)

@@ -8,29 +8,12 @@ from app.models.audit import AuditEvent
 from app.schemas.audit import AuditEventResponse
 from app.security.authentication import get_current_user
 from app.security.authorization import require_project_member
-from app.services.audit_service import list_project_audit_events, list_all_audit_events
+from app.services.audit_service import list_project_audit_events, list_all_audit_events, serialize_audit_event
 
 router = APIRouter(tags=["Audit Log"])
 
 def _build_audit_response(e: AuditEvent, db: Session) -> AuditEventResponse:
-    actor_name = e.actor.full_name if e.actor else "System"
-    actor_role = e.actor.role.role_name if (e.actor and e.actor.role) else "Platform"
-    project_code = e.project.project_code if e.project else None
-    return AuditEventResponse(
-        audit_event_id=e.audit_event_id,
-        project_id=e.project_id,
-        actor_user_id=e.actor_user_id,
-        actor_name=actor_name,
-        actor_role=actor_role,
-        project_code=project_code,
-        event_type=e.event_type,
-        entity_type=e.entity_type,
-        entity_id=e.entity_id,
-        old_values=e.old_values or {},
-        new_values=e.new_values or {},
-        event_description=e.event_description,
-        created_at=e.created_at
-    )
+    return serialize_audit_event(e)
 
 @router.get(
     "/projects/{projectId}/audit-events",

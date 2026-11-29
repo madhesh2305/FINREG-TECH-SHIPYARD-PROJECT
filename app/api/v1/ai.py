@@ -767,9 +767,12 @@ def rag_compare_endpoint(
             "evidence_gaps": [],
             "human_review_required": True,
             "decision": None,
+            "is_fallback": True,
+            "source_mode": "OFFLINE_FALLBACK",
+            "service_status": "RAG_MICROSERVICE_UNAVAILABLE",
             "disclaimer": (
-                "AI-generated comparative analysis for qualified compliance officer review. "
-                "Identifies factual differences and source citations without resolving legal precedence or selecting an authoritative advisor."
+                "Offline schema fallback (AI/RAG microservice on port 8001 is unreachable). "
+                "Requires live service restoration and compliance officer verification."
             ),
             "traceability": {
                 "comparison_id": payload.comparison_id or f"CMP-{uuid.uuid4().hex[:6].upper()}",
@@ -777,9 +780,14 @@ def rag_compare_endpoint(
                 "advisor_ids": [adv_1_dict.get("advice_id", "ADV-101"), adv_2_dict.get("advice_id", "ADV-102")],
                 "jurisdiction": "United Kingdom",
                 "regulatory_area": "AML / CTF & MLR 2017",
+                "source_mode": "OFFLINE_FALLBACK",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
         }
+
+    raw_comp.setdefault("is_fallback", False)
+    raw_comp.setdefault("source_mode", "LIVE_RAG")
+    raw_comp.setdefault("service_status", "CONNECTED")
 
     # Handover requirements:
     # 1. human_review_required: True

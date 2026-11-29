@@ -9,6 +9,7 @@ class AuditEventResponse(BaseModel):
     project_id: Optional[int] = None
     actor_user_id: Optional[int] = None
     actor_name: Optional[str] = None
+    actor_email: Optional[str] = None
     actor_role: Optional[str] = None
     project_code: Optional[str] = None
     event_type: str
@@ -41,7 +42,7 @@ class AuditEventResponse(BaseModel):
     @computed_field
     @property
     def user(self) -> str:
-        return self.actor_name or "System"
+        return self.actor_name or self.actor_email or "System"
 
     @computed_field
     @property
@@ -70,6 +71,19 @@ class AuditEventResponse(BaseModel):
     @computed_field
     @property
     def affectedResource(self) -> str:
+        nv = self.new_values or {}
+        ov = self.old_values or {}
+        if self.entity_type == "REGULATORY_SOURCE":
+            code = nv.get("source_code") or ov.get("source_code") or f"SRC-{str(self.entity_id).zfill(3)}"
+            title = nv.get("source_title") or ov.get("source_title")
+            return f"{code}: {title}" if title else code
+        if self.entity_type == "PROJECT":
+            pcode = self.project_code or nv.get("project_code") or ov.get("project_code")
+            pname = nv.get("project_name") or ov.get("project_name")
+            if pcode and pname:
+                return f"{pcode}: {pname}"
+            if pcode:
+                return pcode
         if self.project_code:
             return f"{self.project_code} ({self.entity_type})"
         return f"{self.entity_type} #{self.entity_id}"
@@ -102,8 +116,14 @@ class AuditEventResponse(BaseModel):
     @computed_field
     @property
     def eventCategory(self) -> str:
-        if self.project_id:
-            return "Project Management"
-        if "USER" in self.event_type or "ROLE" in self.event_type:
+        et = (self.event_type or "").upper()
+        ent = (self.entity_type or "").upper()
+        if ent == "REGULATORY_SOURCE" or "SOURCE_" in et or "REQUIREMENT" in et:
+            return "Regulatory Governance"
+        if "ADVISOR" in et or "INVITATION" in et or ent == "ADVISOR_INVITATION":
+            return "Advisor Engagement"
+        if "USER" in et or "ROLE" in et:
             return "Identity & Access"
+        if "PROJECT" in et or ent == "PROJECT" or self.project_id:
+            return "Project Lifecycle" if "PROJECT_" in et else "Project Management"
         return "System Audit"

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Union
 from pydantic import BaseModel, EmailStr, Field
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.identity import User, Role, RevokedToken
@@ -15,7 +15,7 @@ from app.schemas.audit import AuditEventResponse
 from app.security.authentication import get_current_user
 from app.security.authorization import require_platform_role
 from app.core.exceptions import NotFoundError, ValidationError, ConflictError, ForbiddenError
-from app.services.audit_service import log_audit_event, list_all_audit_events
+from app.services.audit_service import log_audit_event, list_all_audit_events, serialize_audit_event
 
 router = APIRouter(prefix="/admin", tags=["Platform Administration"])
 
@@ -502,32 +502,21 @@ def list_admin_advisor_invitations(
     description="Alias endpoint for admin audit logs (DEF-31)."
 )
 def list_admin_audit_events(
-    limit: int = 100,
+    event_type: Optional[str] = Query(None),
+    entity_type: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=500),
     current_user: User = Depends(require_platform_role("ADMIN")),
     db: Session = Depends(get_db)
 ):
-    events = list_all_audit_events(db=db, limit=limit)
-    results = []
-    for e in events:
-        actor_name = e.actor.full_name if e.actor else "System"
-        actor_role = e.actor.role.role_name if (e.actor and e.actor.role) else "Platform"
-        project_code = e.project.project_code if e.project else None
-        results.append(AuditEventResponse(
-            audit_event_id=e.audit_event_id,
-            project_id=e.project_id,
-            actor_user_id=e.actor_user_id,
-            actor_name=actor_name,
-            actor_role=actor_role,
-            project_code=project_code,
-            event_type=e.event_type,
-            entity_type=e.entity_type,
-            entity_id=e.entity_id,
-            old_values=e.old_values or {},
-            new_values=e.new_values or {},
-            event_description=e.event_description,
-            created_at=e.created_at
-        ))
-    return results
+    events = list_all_audit_events(
+        db=db,
+        event_type=event_type,
+        entity_type=entity_type,
+        search=search,
+        limit=limit,
+    )
+    return [serialize_audit_event(e) for e in events]
 
 
 @router.get(
@@ -539,7 +528,7 @@ def list_admin_audit_events(
 def list_admin_regulatory_sources(
     validation_state: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=100),
+    page_size: int = Query(100, ge=1, le=200),
     current_user: User = Depends(require_platform_role("ADMIN")),
     db: Session = Depends(get_db)
 ):
@@ -569,3 +558,35 @@ def admin_validate_regulatory_source(
     from app.services.regulatory_service import validate_regulatory_source
     req = RegulatorySourceValidationRequest(**payload)
     return validate_regulatory_source(db=db, source_id=sourceId, request=req, reviewer=current_user)
+
+
+@router.post(
+    "/regulatory-sources/{sourceId}/document",
+    status_code=status.HTTP_200_OK,
+    summary="Admin Upload Regulatory Source PDF",
+    description="Uploads and validates a PDF document attached to a regulatory source. Restricted to ADMIN."
+)
+async def admin_upload_regulatory_source_document(
+    sourceId: int,
+    request: Request,
+    current_user: User = Depends(require_platform_role("ADMIN")),
+    db: Session = Depends(get_db)
+):
+    from app.services.regulatory_service import handle_regulatory_document_upload
+    return await handle_regulatory_document_upload(db=db, source_id=sourceId, request=request, actor=current_user)
+
+
+@router.get(
+    "/regulatory-sources/{sourceId}/document",
+    status_code=status.HTTP_200_OK,
+    summary="Admin Retrieve Regulatory Source PDF",
+    description="Opens or downloads the stored PDF file for a regulatory source if present in backend storage."
+)
+def admin_download_regulatory_source_document(
+    sourceId: int,
+    download: bool = Query(False),
+    current_user: User = Depends(require_platform_role("ADMIN")),
+    db: Session = Depends(get_db)
+):
+    from app.services.regulatory_service import build_regulatory_document_file_response
+    return build_regulatory_document_file_response(db=db, source_id=sourceId, download=download)

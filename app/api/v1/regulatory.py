@@ -1,6 +1,6 @@
 import math
 from typing import List, Optional, Union
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
@@ -19,10 +19,12 @@ from app.schemas.regulatory import (
 from app.security.authentication import get_current_user
 from app.security.authorization import ProjectAccessGuard, require_platform_role, require_project_member
 from app.services.regulatory_service import (
+    build_regulatory_document_file_response,
     create_project_requirement,
     create_regulatory_source,
     get_project_requirement_by_id,
     get_regulatory_source_by_id,
+    handle_regulatory_document_upload,
     jurisdictions_match,
     list_advisor_assigned_requirements,
     list_project_requirements,
@@ -102,6 +104,37 @@ def create_source(
     db: Session = Depends(get_db)
 ):
     return create_regulatory_source(db=db, request=request, actor=current_user)
+
+@router.get(
+    "/regulatory/sources/{sourceId}/document",
+    status_code=status.HTTP_200_OK,
+    summary="Open or Download Regulatory Source PDF",
+    description="Streams the persisted PDF document for a regulatory source when uploaded to backend storage. Returns 404 for reference-only sources."
+)
+def get_source_document(
+    sourceId: int,
+    download: bool = Query(False, description="Force Content-Disposition: attachment"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return build_regulatory_document_file_response(db=db, source_id=sourceId, download=download)
+
+
+@router.post(
+    "/regulatory/sources/{sourceId}/document",
+    response_model=RegulatorySourceResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Upload PDF Document for Regulatory Source",
+    description="Attaches and structurally validates a PDF document for a regulatory source. Restricted to ADMIN."
+)
+async def upload_source_document(
+    sourceId: int,
+    request: Request,
+    current_user: User = Depends(require_platform_role("ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return await handle_regulatory_document_upload(db=db, source_id=sourceId, request=request, actor=current_user)
+
 
 @router.patch(
     "/regulatory/sources/{sourceId}/validate",
@@ -226,6 +259,15 @@ def get_global_regulatory_requirements(
             if not any(tok in text_blob for tok in scope_l.replace("&", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 3):
                 continue
 
+        if is_approved:
+            status_label = "Validated"
+        elif s.validation_status == "REJECTED" or s.validation_state == "REJECTED":
+            status_label = "Rejected"
+        elif s.validation_state == "CHANGES_REQUESTED":
+            status_label = "Changes requested"
+        else:
+            status_label = "Review due"
+
         results.append({
             "id": f"REQ-{s.source_id:03d}",
             "source_id": s.source_id,
@@ -245,12 +287,15 @@ def get_global_regulatory_requirements(
             "topic": s.topic,
             "applicability": s.applicability_notes or s.applicability_rationale or "Requires per-project applicability verification",
             "validationState": s.validation_state,
-            "validationStatus": "Validated" if is_approved else s.validation_state,
-            "status": "Validated" if is_approved else s.validation_state,
+            "validationStatus": status_label,
+            "status": status_label,
             "reviewerName": s.reviewer_name,
             "reviewedAt": s.reviewed_at.isoformat() if s.reviewed_at else None,
             "reviewReason": s.review_reason,
             "documentName": s.document_name,
+            "hasStoredDocument": s.has_stored_document,
+            "documentDownloadUrl": s.document_download_url,
+            "documentStorageStatus": s.document_storage_status,
             "sourceUrl": s.source_url,
             "description": s.relevance or s.source_title,
         })
