@@ -58,6 +58,8 @@ abc-shield-ai/
 ## 2. Modified & Newly Created Files
 
 ### Newly Created Files:
+- `abc-shield-ai/tests/test_uat_rag01_service_reliability.py` – UAT regression tests for Finding RAG-01 (dynamic health status, degraded states, model warm-up, candidate validation status integrity).
+- `abc-shield-ai/scripts/verify_services.ps1` – Operational health probe script validating RAG (8001), Backend (8000), and Frontend (5173).
 - `abc-shield-ai/tests/test_builder_integration.py` – Test suite covering `POST /api/v1/rag/analyze`, Builder aliases (`prompt`/`text`), and Gateway route `/projects/{projectId}/compare-advice`.
 - `abc-shield-ai/tests/test_second_integration_audit.py` – Test suite covering 8 CORS origins, Format B 409 Conflict, and tenant isolation.
 - `abc-shield-ai/tests/test_audit_corrections_vishal.py` – Test suite covering first audit corrections (CORS 6 origins, vector threshold `>= 25`, Pydantic `extra="ignore"`).
@@ -126,8 +128,10 @@ python -m uvicorn api.main:app --host 127.0.0.1 --port 8001
 
 ## 6. Test Results Summary
 
-- **Total Tests Collected:** **887**
-- **Total Tests Passed:** **887**
+- **Total Tests Collected:** **894** (includes 7 new UAT regression tests in `test_uat_rag01_service_reliability.py`)
+- **Total Tests Passed:** **894**
 - **Total Tests Failed:** **0**
 - **Pass Rate:** **100%**
 - **Execution Time:** ~2 minutes
+- **Backend Integration Tests:** **24 passed** (100% pass rate in `D:\vishal-backend`)
+- **Operational Verification:** Verified via `scripts/verify_services.ps1` across all three services

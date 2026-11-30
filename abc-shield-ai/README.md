@@ -782,20 +782,44 @@ cd "D:\vishal-backend"
 
 ---
 
+### Service Verification & Operational Health Probe
+An automated PowerShell health probe script is provided at `scripts/verify_services.ps1` to verify all three services simultaneously before running integration tests or UAT:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\verify_services.ps1
+```
+The script validates:
+1. **AI/RAG Microservice (Port 8001)**: Probes `/health` and `/api/v1/health` for dynamic status (`ok`), pipeline readiness (`rag_pipeline_initialized: true`), and vector connectivity (`chromadb_status: connected`).
+2. **Main Backend Gateway (Port 8000)**: Probes `/api/v1/rag/health` for gateway readiness (`healthy`) and RAG bridge status (`connected`).
+3. **Builder Frontend (Port 5173)**: Probes HTTP listener on port 5173 for UI availability.
+
+---
+
 ### Automated Test Execution & Results
 
-#### Full AI/RAG Regression Suite (887 tests):
+#### Full AI/RAG Regression Suite (894 tests):
 ```powershell
 cd "D:\FInregTech Shipyard\abc-shield-ai"
 & ".\.venv\Scripts\pytest.exe" tests -q
 ```
-**Result:** `887 passed in 38.16s` (100% pass rate).
+**Result:** `894 passed in 121.30s` (100% pass rate).
+Includes new UAT regression suite: `tests/test_uat_rag01_service_reliability.py` (7 tests verifying dynamic health reporting, degraded states, model warm-up, and candidate approval integrity).
 
 #### Main Backend Integration Test Suite (24 tests):
 ```powershell
 cd "D:\vishal-backend"
 & "D:\FInregTech Shipyard\.venv\Scripts\pytest.exe" tests/test_rag_integration.py tests/test_rag_handover_endpoints.py -v
 ```
-**Result:** `24 passed in 11.31s` (100% pass rate).
+**Result:** `24 passed in 9.50s` (100% pass rate).
+
+---
+
+### UAT Finding RAG-01 Resolution Summary
+- **Finding:** RAG service unavailable on port 8001 / HTTP 503 on `/api/v1/rag/analyze` / Builder UI warning.
+- **Root Cause:** Transient process lifetime in local environments combined with static health check masking (`rag_pipeline_initialized=True` previously hardcoded).
+- **Remediation:**
+  1. Hardened `api/routes/health.py` and `api/dependencies.py` with dynamic `check_pipeline_readiness()` verifying model load, ChromaDB responsiveness, and vector count >= 25.
+  2. Verified lifespan startup warm-up (`all-MiniLM-L6-v2`, 384 dimensions) in `api/main.py`.
+  3. Added `scripts/verify_services.ps1` for pre-flight operational checks.
+  4. Verified controlled HTTP 503 on service outage and immediate automatic recovery upon restart.
 
 

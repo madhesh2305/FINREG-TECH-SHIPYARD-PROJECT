@@ -117,11 +117,33 @@ def reset_grounded_generator() -> None:
 def check_chromadb_connectivity() -> bool:
     """Non-sensitive check verifying ChromaDB is responsive."""
     try:
-        gen = get_grounded_generator()
-        count = gen.retriever.vector_store._get_collection().count()
+        store = get_configured_vector_store()
+        count = store._get_collection().count()
         return count >= 0
     except Exception as e:
         logger.error("ChromaDB connectivity check failed: %s", e)
+        return False
+
+
+def check_pipeline_readiness() -> bool:
+    """Verifies that RAG pipeline components are fully initialized and operational.
+
+    Validates:
+    1. GroundedGenerator singleton is instantiated without error.
+    2. EmbeddingManager and SentenceTransformer model are loaded.
+    3. ChromaVectorStore has access to collection with at least 25 canonical records.
+    4. ConflictDetector is present.
+    """
+    try:
+        gen = get_grounded_generator()
+        if gen is None or gen.retriever is None or gen.retriever.vector_store is None:
+            return False
+        if gen.retriever.embedding_manager is None or gen.conflict_detector is None:
+            return False
+        count = gen.retriever.vector_store._get_collection().count()
+        return count >= 25
+    except Exception as e:
+        logger.error("RAG pipeline readiness check failed: %s", e)
         return False
 
 

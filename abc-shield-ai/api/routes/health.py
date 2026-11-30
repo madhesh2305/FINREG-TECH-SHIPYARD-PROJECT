@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter
 from api.models.health import HealthResponse
-from api.dependencies import check_chromadb_connectivity
+from api.dependencies import check_chromadb_connectivity, check_pipeline_readiness
 from config.settings import settings
 
 router = APIRouter(tags=["Health & Status"])
@@ -23,11 +23,14 @@ router = APIRouter(tags=["Health & Status"])
 def get_health() -> HealthResponse:
     """Retrieve operational status for load balancers and system monitoring."""
     chroma_ok = check_chromadb_connectivity()
+    pipeline_ok = check_pipeline_readiness() if chroma_ok else False
+    is_healthy = chroma_ok and pipeline_ok
+
     return HealthResponse(
-        status="ok" if chroma_ok else "degraded",
+        status="ok" if is_healthy else "degraded",
         app_name="ABC Shield FinRegTech API",
         version="1.0.0",
-        rag_pipeline_initialized=True,
+        rag_pipeline_initialized=pipeline_ok,
         chromadb_status="connected" if chroma_ok else "disconnected",
         environment=settings.environment,
     )
