@@ -609,21 +609,16 @@ export async function acceptAdvisorInvitation(projectId, invitationId) {
 }
 
 /**
- * Submits authoritative advice for a project requirement (ADVICE-02)
- * Persists to PostgreSQL backend and client-side project vault with audit logging
+ * Submits authoritative advice for a project requirement (ADVICE-02 / ADV-API-01)
+ * Persists to PostgreSQL backend and records audit logging only upon verified HTTP success.
+ * Throws backend errors without local simulation when the live route fails.
  */
 export async function submitProjectAdvice(projectId, advicePayload) {
-  let backendRes = null;
-  let lastErr = null;
-  try {
-    backendRes = await apiCall(`/projects/${projectId}/advice`, 'POST', advicePayload);
-  } catch (err) {
-    lastErr = err;
-    console.warn(`[advisorService] Live POST /projects/${projectId}/advice returned:`, err.message);
-  }
+  // Call authoritative backend endpoint POST /projects/{projectId}/advice
+  const backendRes = await apiCall(`/projects/${projectId}/advice`, 'POST', advicePayload);
 
-  // Create persistent advice entry in client-side vault for the project
-  const adviceId = backendRes?.advice_id || Date.now();
+  // Authoritative backend persistence confirmed (HTTP 200/201)
+  const adviceId = backendRes?.advice_id || backendRes?.id || Date.now();
   const createdRecord = {
     advice_id: adviceId,
     id: adviceId,

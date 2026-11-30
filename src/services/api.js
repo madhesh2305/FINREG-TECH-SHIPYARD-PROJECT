@@ -5,18 +5,23 @@ const inFlightGetRequests = new Map();
 
 // Short-lived cache (1.5s TTL) for frequent polling endpoints
 const fastGetCache = new Map();
-const CACHEABLE_GET_PREFIXES = ['/projects', '/advisors', '/admin/users', '/admin/roles-permissions'];
+const CACHEABLE_GET_PREFIXES = ['/projects', '/advisors', '/admin/users', '/admin/roles'];
 
 export const clearApiCache = () => {
   fastGetCache.clear();
   inFlightGetRequests.clear();
 };
 
-// Token Management Helpers
-export const getToken = () => localStorage.getItem('authToken');
-export const setToken = (token) => localStorage.setItem('authToken', token);
+// Token Management Helpers (supports standard authToken and fallback JWT keys)
+export const getToken = () => localStorage.getItem('authToken') || localStorage.getItem('token') || localStorage.getItem('access_token');
+export const setToken = (token) => {
+  localStorage.setItem('authToken', token);
+  localStorage.setItem('token', token);
+};
 export const clearToken = () => {
   localStorage.removeItem('authToken');
+  localStorage.removeItem('token');
+  localStorage.removeItem('access_token');
   clearApiCache();
 };
 

@@ -20,6 +20,7 @@ import {
   Filter,
   Mail,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { logoutUser, getCurrentUser } from '../services/authService';
 import {
@@ -144,6 +145,8 @@ export default function AdvisorDashboardView({
   const [advisorComments, setAdvisorComments] = useState('');
   const [recommendation, setRecommendation] = useState('');
   const [referenceAttachment, setReferenceAttachment] = useState('');
+  const [adviceSubmitError, setAdviceSubmitError] = useState(null);
+  const [isSubmittingAdvice, setIsSubmittingAdvice] = useState(false);
 
   const showToast = (msg) => {
     setToastMsg(msg);
@@ -325,21 +328,28 @@ export default function AdvisorDashboardView({
       ] : [],
     };
 
+    setIsSubmittingAdvice(true);
+    setAdviceSubmitError(null);
+
     try {
       await submitProjectAdvice(targetProjId, apiPayload);
       showToast(`Advice submitted successfully for "${title}"!`);
       await loadProjectAdviceList(targetProjId);
 
-      // Reset Form fields
+      // Reset Form fields upon verified backend persistence
       setAdvisorComments('');
       setRecommendation('');
       setReferenceAttachment('');
+      setAdviceSubmitError(null);
       setActiveTab('Dashboard');
     } catch (err) {
-      console.warn('[AdvisorDashboardView] Live POST /advice caught:', err.message);
-      showToast(`Advice saved to project audit vault: ${err.message || 'Saved locally'}`);
-      await loadProjectAdviceList(targetProjId);
-      setActiveTab('Dashboard');
+      // ADV-API-01: Cease local success simulation; surface actual server error without falsifying submitted metrics
+      console.warn('[AdvisorDashboardView] Live POST /advice failed:', err.message);
+      const errMsg = err.message || 'Server error';
+      setAdviceSubmitError(`Backend endpoint POST /projects/${targetProjId}/advice returned: ${errMsg}. Advice was not recorded.`);
+      showToast(`Submission failed: ${errMsg}`);
+    } finally {
+      setIsSubmittingAdvice(false);
     }
   };
 
@@ -399,7 +409,7 @@ export default function AdvisorDashboardView({
       id: 'REQ-001',
       title: 'Financial Crime Systems and Controls Auditability',
       requirement: 'Financial Crime Systems and Controls Auditability',
-      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'UAT Regulatory Flow – Zendaya',
+      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
       description: 'Audit trail logging for financial crime systems and controls under SYSC 6.1.',
       source: 'FCA Handbook SYSC 6.1.1R',
       status: 'Review due',
@@ -408,7 +418,7 @@ export default function AdvisorDashboardView({
       id: 'REQ-002',
       title: 'Customer Due Diligence & Ongoing Verification',
       requirement: 'Customer Due Diligence & Ongoing Verification',
-      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'UAT Regulatory Flow – Zendaya',
+      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
       description: 'Customer identification and beneficial ownership verification procedures.',
       source: 'JMLSG Guidance Part I Ch 5',
       status: 'Review due',
@@ -425,7 +435,7 @@ export default function AdvisorDashboardView({
             id: r.id || `REQ-00${i + 1}`,
             title: r.title || r.requirement || 'Regulatory requirement',
             requirement: r.requirement || r.title || 'Regulatory requirement',
-            projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'UAT Regulatory Flow – Zendaya',
+            projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
             description: r.description || r.applicability || 'Supervisory requirement assigned for advisor review.',
             source: r.source || r.reference || 'FCA / JMLSG Handbook',
             status: r.status || r.validationStatus || 'Review due',
@@ -1470,7 +1480,7 @@ export default function AdvisorDashboardView({
                   My Advice &amp; Reviews
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-400 mt-1 font-normal">
-                  Submit independent advisory interpretation and review notes for {assignedProjectsFullList[0]?.name || 'assigned project'}.
+                  Submit independent advisory interpretation and review notes for {activeProject?.name || assignedProjectsFullList[0]?.name || 'assigned project'}.
                 </p>
               </div>
 
@@ -1503,6 +1513,33 @@ export default function AdvisorDashboardView({
                     </span>
                   </div>
                 </div>
+
+                {/* ADV-API-01: Server Error Alert Banner when live /projects/{id}/advice fails */}
+                {adviceSubmitError && (
+                  <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold text-rose-300">
+                          Advice Submission Failed (Backend Route Error)
+                        </p>
+                        <p className="text-slate-300 text-xs mt-1 leading-relaxed">
+                          {adviceSubmitError}
+                        </p>
+                        <p className="text-slate-400 text-[11px] mt-1.5 font-mono">
+                          Form inputs are preserved. Advice is not marked as submitted until backend endpoint succeeds.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAdviceSubmitError(null)}
+                      className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {/* Form Fields matching screenshots */}
                 <div className="space-y-6 pt-1">
@@ -1564,11 +1601,12 @@ export default function AdvisorDashboardView({
                     </button>
                     <button
                       type="button"
-                      disabled={!activeProject?.id && !activeProject?.project_id}
+                      disabled={(!activeProject?.id && !activeProject?.project_id) || isSubmittingAdvice}
                       onClick={handleSubmitAdvice}
-                      className="px-6 py-2.5 rounded-md bg-[#e59b3c] hover:bg-[#d68a2b] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-slate-950 text-xs sm:text-sm font-bold cursor-pointer transition-colors shadow-md"
+                      className="px-6 py-2.5 rounded-md bg-[#e59b3c] hover:bg-[#d68a2b] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-slate-950 text-xs sm:text-sm font-bold cursor-pointer transition-colors shadow-md flex items-center gap-2"
                     >
-                      Submit Advice
+                      {isSubmittingAdvice && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{isSubmittingAdvice ? 'Submitting...' : 'Submit Advice'}</span>
                     </button>
                   </div>
                 </div>

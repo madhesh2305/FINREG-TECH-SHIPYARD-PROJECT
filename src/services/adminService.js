@@ -649,8 +649,7 @@ export async function updateUserStatus(userId, status, userEmail = null) {
 
 /**
  * Fetches roles and permissions definitions via GET /admin/roles
- * (Item A-6: Updated to live backend route GET /api/v1/admin/roles)
- * Returns comprehensive, authoritative role specifications if backend endpoint is unavailable.
+ * (API-ROLES-01: Exclusively calls supported GET /api/v1/admin/roles route)
  */
 export async function getRolesPermissions() {
   try {
@@ -658,11 +657,7 @@ export async function getRolesPermissions() {
     if (Array.isArray(data) && data.length > 0) return data;
     if (data?.roles && Array.isArray(data.roles) && data.roles.length > 0) return data.roles;
   } catch (err) {
-    try {
-      const data = await apiCall('/admin/roles-permissions', 'GET');
-      if (Array.isArray(data) && data.length > 0) return data;
-      if (data?.roles && Array.isArray(data.roles) && data.roles.length > 0) return data.roles;
-    } catch (_) {}
+    console.warn('[adminService] GET /admin/roles returned:', err.message);
   }
   return DEFAULT_PLATFORM_ROLES;
 }

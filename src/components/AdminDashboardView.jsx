@@ -108,6 +108,7 @@ export default function AdminDashboardView({
   const [selectedStatusFilter, setSelectedStatusFilter] = useState('All statuses');
   const [deactivatingUser, setDeactivatingUser] = useState(null);
   const [showStatusRecordedBanner, setShowStatusRecordedBanner] = useState(false);
+  const [adminApiAuthError, setAdminApiAuthError] = useState(null);
 
   // Reload live users from PostgreSQL and company-provisioned directory
   const reloadUsers = async () => {
@@ -132,18 +133,21 @@ export default function AdminDashboardView({
               platform_role: rawRole,
               status: isActive ? 'Active' : 'Inactive',
               is_active: isActive,
-              registered: u.created_at
-                ? new Date(u.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                : 'Recently',
-              lastLogin: u.updated_at
-                ? new Date(u.updated_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                : 'Recently',
+              registered: (u.created_at || u.registered_at)
+                ? new Date(u.created_at || u.registered_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                : 'Registration date unavailable',
+              lastLogin: (u.last_login_at || u.last_login)
+                ? new Date(u.last_login_at || u.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                : 'Last login unavailable',
             };
           })
         );
       }
     } catch (err) {
       console.warn('[AdminDashboardView] reloadUsers error:', err);
+      if (err?.status === 401 || (err?.message || '').includes('401')) {
+        setAdminApiAuthError('Live Admin API calls returned 401 Unauthorized. Backend session requires an authenticated Admin JWT Bearer token.');
+      }
     }
   };
 
@@ -728,12 +732,12 @@ export default function AdminDashboardView({
                 platform_role: rawRole,
                 status: isActive ? 'Active' : 'Inactive',
                 is_active: isActive,
-                registered: u.created_at
-                  ? new Date(u.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Recently',
-                lastLogin: u.updated_at
-                  ? new Date(u.updated_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Recently',
+                registered: (u.created_at || u.registered_at)
+                  ? new Date(u.created_at || u.registered_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                  : 'Registration date unavailable',
+                lastLogin: (u.last_login_at || u.last_login)
+                  ? new Date(u.last_login_at || u.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                  : 'Last login unavailable',
               };
             })
           );
@@ -781,11 +785,23 @@ export default function AdminDashboardView({
     };
   }, []);
 
+  const activeProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'ACTIVE' || (p.status || '').toUpperCase() === 'IN PROGRESS'
+  ).length;
+  const underReviewProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'UNDER REVIEW'
+  ).length;
+  const draftProjCount = projectsList.filter(
+    (p) => (p.status || '').toUpperCase() === 'DRAFT' || (p.status || '').toUpperCase() === 'COMPLETED'
+  ).length;
+
   const totalUsersDisplay = String(Math.max(users.length, adminStats?.total_users || 0)).padStart(2, '0');
   const activeUsersDisplay = String(Math.max(users.filter((u) => u.status === 'Active').length, adminStats?.active_users || 0)).padStart(2, '0');
-  const totalProjectsDisplay = String(Math.max(projectsList.length, adminStats?.total_projects || 0)).padStart(2, '0');
+  const totalProjectsDisplay = String(
+    Math.max(projectsList.length, activeProjCount + underReviewProjCount + draftProjCount, adminStats?.total_projects || 0)
+  ).padStart(2, '0');
 
-  // 6 Metric Cards computed dynamically from live platform data (DEF-03 & ADMIN-04)
+  // 6 Metric Cards computed dynamically from live platform data (ADMIN-COUNTS-01 reconciled)
   const metricCards = [
     {
       title: 'Total Users',
@@ -800,7 +816,7 @@ export default function AdminDashboardView({
     {
       title: 'Total Projects',
       val: totalProjectsDisplay,
-      subtitle: `${projectsList.filter((p) => (p.status || '').toUpperCase() !== 'DRAFT').length} active · ${projectsList.filter((p) => (p.status || '').toUpperCase() === 'DRAFT').length} draft`,
+      subtitle: `${activeProjCount} active · ${underReviewProjCount} under review · ${draftProjCount} draft`,
     },
     {
       title: 'Active Advisor Invitations',
@@ -824,16 +840,6 @@ export default function AdminDashboardView({
     date: u.registered ? u.registered.slice(0, 6).toUpperCase() : 'TODAY',
     text: `${u.name} · ${u.role}`,
   }));
-
-  const activeProjCount = projectsList.filter(
-    (p) => (p.status || '').toUpperCase() === 'ACTIVE' || (p.status || '').toUpperCase() === 'IN PROGRESS'
-  ).length;
-  const underReviewProjCount = projectsList.filter(
-    (p) => (p.status || '').toUpperCase() === 'UNDER REVIEW'
-  ).length;
-  const draftProjCount = projectsList.filter(
-    (p) => (p.status || '').toUpperCase() === 'DRAFT' || (p.status || '').toUpperCase() === 'COMPLETED'
-  ).length;
 
   const projectStatusOverview = [
     { count: String(activeProjCount).padStart(2, '0'), label: 'Active projects' },
@@ -1093,6 +1099,30 @@ export default function AdminDashboardView({
 
         {/* MAIN CONTENT AREA */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full">
+          {/* AUTH-01: Admin API Authentication Failure Alert Banner */}
+          {adminApiAuthError && (
+            <div className="mb-6 p-4 rounded-xl border border-rose-800/80 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-rose-300">
+                    Admin API Authentication Notice (HTTP 401 Unauthorized)
+                  </p>
+                  <p className="text-slate-300 text-xs mt-0.5 leading-relaxed">
+                    {adminApiAuthError} — Backend endpoints (/api/v1/admin/*) require an authenticated Administrator database account and valid JWT token. Showing local prototype data until live backend authentication succeeds.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminApiAuthError(null)}
+                className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: DASHBOARD VIEW matching uploaded Images 1, 2, 3 */}
           {activeTab === 'Dashboard' && (
             <div className="space-y-6 sm:space-y-8 animate-fadeIn text-left">
@@ -2082,9 +2112,17 @@ export default function AdminDashboardView({
                   <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
                     Audit Logs
                   </h1>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-2 font-normal max-w-3xl leading-relaxed">
-                    Authorized platform audit events cannot be edited or deleted through the Admin interface.
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2 mt-2">
+                    <p className="text-xs sm:text-sm text-slate-400 font-normal leading-relaxed">
+                      Authorized platform audit events cannot be edited or deleted through the Admin interface.
+                    </p>
+                    {adminApiAuthError && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-950/60 text-amber-300 border border-amber-800/60">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                        Local Session Events (Backend stream requires admin authentication 401)
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -3269,11 +3307,11 @@ export default function AdminDashboardView({
               </div>
               <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
                 <span className="text-slate-500 block mb-1 font-medium">Registered Date</span>
-                <span className="text-slate-200 font-semibold">{selectedUserForDetails.registered || '29 Nov 2026'}</span>
+                <span className="text-slate-200 font-semibold">{selectedUserForDetails.registered || 'Registration date unavailable'}</span>
               </div>
               <div className="p-3 rounded-lg bg-[#111216] border border-slate-800">
                 <span className="text-slate-500 block mb-1 font-medium">Last Login</span>
-                <span className="text-slate-200 font-semibold">{selectedUserForDetails.lastLogin || 'Today'}</span>
+                <span className="text-slate-200 font-semibold">{selectedUserForDetails.lastLogin || 'Last login unavailable'}</span>
               </div>
             </div>
 
