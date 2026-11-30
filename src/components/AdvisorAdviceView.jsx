@@ -1,16 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { ArrowLeft, Check, CheckCircle2 } from 'lucide-react';
+import { ArrowLeft, Check, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react';
 import { getProjectAdvice, updateProjectAdvice } from '../services/advisorService';
 
 export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
   const [selectedAdvice, setSelectedAdvice] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
+  const [statusError, setStatusError] = useState(null);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [adviceList, setAdviceList] = useState([]);
 
   useEffect(() => {
     let isMounted = true;
     async function loadAdvice() {
-      const pid = activeProject?.id || activeProject?.project_id || 1;
+      const pid = activeProject?.id || activeProject?.project_id || (activeProject?.code || 'PRJ-4F46B1');
       try {
         const data = await getProjectAdvice(pid);
         if (isMounted) {
@@ -57,47 +59,66 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
 
   const handleUpdateStatus = async (id, newStatus) => {
     const targetItem = adviceList.find((a) => a.id === id);
-    const pid = activeProject?.id || activeProject?.project_id || 1;
+    const pid = activeProject?.id || activeProject?.project_id || (activeProject?.code || 'PRJ-4F46B1');
     const backendStatus = newStatus === 'Accepted' ? 'REVIEWED' : 'SUBMITTED';
 
-    if (targetItem?.advice_id) {
-      try {
-        await updateProjectAdvice(pid, targetItem.advice_id, { advice_status: backendStatus });
-      } catch (e) {
-        console.warn('[AdvisorAdviceView] Backend status update failed:', e.message);
+    // ADV-STATUS-02: Prevent accepting unconfirmed local timestamp IDs (e.g. 1796039046065)
+    if (!targetItem?.advice_id || String(targetItem.advice_id).length > 11) {
+      const isTimestampId = targetItem?.advice_id && String(targetItem.advice_id).length > 11;
+      const warnMsg = isTimestampId
+        ? `Cannot accept: Advice record (ID: ${targetItem.advice_id}) is a client-side prototype record. The backend rejected the initial submission (HTTP 403 Forbidden).`
+        : 'Cannot accept: Advice record lacks a valid backend database ID.';
+      setStatusError(warnMsg);
+      setToastMsg('Status update blocked: Unverified backend ID');
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
+
+    setIsUpdatingStatus(true);
+    setStatusError(null);
+
+    try {
+      await updateProjectAdvice(pid, targetItem.advice_id, { advice_status: backendStatus });
+
+      setAdviceList((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                status: newStatus,
+                statusBadge:
+                  newStatus === 'Accepted'
+                    ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
+                    : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
+                dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
+              }
+            : item
+        )
+      );
+
+      if (selectedAdvice && selectedAdvice.id === id) {
+        setSelectedAdvice((prev) => ({
+          ...prev,
+          status: newStatus,
+          statusBadge:
+            newStatus === 'Accepted'
+              ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
+              : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
+          dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
+        }));
       }
+
+      setToastMsg(`Advice status updated to "${newStatus}" for ${id}`);
+      setTimeout(() => setToastMsg(null), 3000);
+    } catch (err) {
+      console.warn('[AdvisorAdviceView] Backend status update failed:', err.message);
+      const errMsg = err.message || 'Server error';
+      setStatusError(`Status update failed: Backend PATCH /projects/${pid}/advice/${targetItem.advice_id} returned ${errMsg}.`);
+      setToastMsg(`Update failed: ${errMsg}`);
+      setTimeout(() => setToastMsg(null), 4000);
+    } finally {
+      setIsUpdatingStatus(false);
     }
-
-    setAdviceList((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              status: newStatus,
-              statusBadge:
-                newStatus === 'Accepted'
-                  ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-                  : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-              dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
-            }
-          : item
-      )
-    );
-
-    if (selectedAdvice && selectedAdvice.id === id) {
-      setSelectedAdvice((prev) => ({
-        ...prev,
-        status: newStatus,
-        statusBadge:
-          newStatus === 'Accepted'
-            ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-            : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-        dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
-      }));
-    }
-
-    setToastMsg(`Status updated to "${newStatus}" for ${id}`);
-    setTimeout(() => setToastMsg(null), 3000);
   };
 
   // IF AN ADVICE IS SELECTED, RENDER FULL ADVICE DETAILS VIEW MATCHING media_1791738592058_78459760.png & media_1791738603315_95574266.png
@@ -278,6 +299,33 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
               </div>
             </div>
 
+            {/* ADV-STATUS-02: Backend Route Failure Banner */}
+            {statusError && (
+              <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold text-rose-300">
+                      Advice Acceptance Failed (Backend Route Mismatch / ID Error)
+                    </p>
+                    <p className="text-slate-300 text-xs mt-1 leading-relaxed">
+                      {statusError}
+                    </p>
+                    <p className="text-slate-400 text-[11px] mt-1.5 font-mono">
+                      Advice acceptance is rejected by the server or the record lacks a backend database ID.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusError(null)}
+                  className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {/* Action Buttons */}
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
@@ -293,10 +341,18 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
 
               <button
                 type="button"
+                disabled={isUpdatingStatus || selectedAdvice.status === 'Accepted' || !selectedAdvice.advice_id || String(selectedAdvice.advice_id).length > 11}
                 onClick={() => handleUpdateStatus(selectedAdvice.id, 'Accepted')}
-                className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-colors cursor-pointer"
+                className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-colors cursor-pointer flex items-center gap-2"
               >
-                Accept advice
+                {isUpdatingStatus && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {selectedAdvice.status === 'Accepted'
+                    ? 'Accepted'
+                    : isUpdatingStatus
+                    ? 'Accepting...'
+                    : 'Accept advice'}
+                </span>
               </button>
             </div>
           </div>

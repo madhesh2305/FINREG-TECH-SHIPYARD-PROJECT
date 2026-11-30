@@ -626,16 +626,37 @@ export async function getCurrentUser() {
   return null;
 }
 
+// Module-level deduplication for logout requests (AUTH-04)
+let inFlightLogoutPromise = null;
+
 /**
  * Signs out the current user and completely cleans up session storage
+ * (AUTH-04: Prevents duplicate logout calls from sending repeated jti token revocation requests)
  * (Item A-5: Purges all finreg_* keys to prevent cross-account data leakage)
  */
 export async function logoutUser() {
-  try {
-    await apiCall('/auth/logout', 'POST');
-  } catch (e) {}
+  if (inFlightLogoutPromise) {
+    return inFlightLogoutPromise;
+  }
+
+  const token = getToken();
+
+  // Clear token immediately from browser storage so no concurrent or subsequent handlers reuse it
   clearToken();
   clearApiCache();
+
+  inFlightLogoutPromise = (async () => {
+    try {
+      if (token) {
+        await apiCall('/auth/logout', 'POST');
+      }
+    } catch (e) {
+      // Safe to ignore if already revoked by backend or offline
+    } finally {
+      inFlightLogoutPromise = null;
+    }
+  })();
+
   try {
     // Preserve UI preferences
     const preservedTheme = localStorage.getItem('theme');

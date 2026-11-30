@@ -52,19 +52,31 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
         pid ? getProjectMembers(pid).catch(() => []) : Promise.resolve([]),
       ]);
 
-      const localInvites = getLocalAdvisorInvitations();
-      const allInvites = [...(Array.isArray(invites) ? invites : []), ...localInvites];
-
-      // 1. Accepted invitations & project assignments
-      const acceptedEmails = new Set(
-        allInvites
-          .filter((inv) => {
-            const st = (inv.invitation_status || inv.status || '').toUpperCase();
-            return st === 'ACCEPTED';
-          })
-          .map((inv) => (inv.advisor_email || inv.email || '').toLowerCase().trim())
+      // ADV-INVITE-02: Prioritize remote backend invitation status over stale local cache
+      const remoteInvites = Array.isArray(invites) ? invites : [];
+      const seenRemoteEmails = new Set(
+        remoteInvites
+          .map((i) => (i.advisor_email || i.email || i.user_email || i.invitee_email || i.advisor?.email || '').toLowerCase().trim())
           .filter(Boolean)
       );
+
+      const localInvites = getLocalAdvisorInvitations().filter((li) => {
+        const em = (li.advisor_email || li.email || '').toLowerCase().trim();
+        return !seenRemoteEmails.has(em);
+      });
+
+      const allInvites = [...remoteInvites, ...localInvites];
+
+      // 1. Accepted invitations & project assignments
+      const acceptedEmails = new Set();
+      allInvites.forEach((inv) => {
+        const st = (inv.invitation_status || inv.status || inv.state || '').toUpperCase();
+        const isAcc = st === 'ACCEPTED' || st === 'ACTIVE' || st === 'APPROVED' || inv.is_accepted === true || inv.accepted === true;
+        if (isAcc) {
+          const em = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || inv.advisor?.email || '').toLowerCase().trim();
+          if (em) acceptedEmails.add(em);
+        }
+      });
 
       try {
         const rawAssignments = localStorage.getItem('finreg_advisor_assignments');
@@ -76,23 +88,24 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
         }
       } catch (e) {}
 
-      // 2. Pending invitations (excluding already accepted)
-      const pendingEmails = new Set(
-        allInvites
-          .filter((inv) => {
-            const st = (inv.invitation_status || inv.status || 'PENDING').toUpperCase();
-            return st === 'PENDING' || st === 'INVITED';
-          })
-          .map((inv) => (inv.advisor_email || inv.email || '').toLowerCase().trim())
-          .filter((e) => Boolean(e) && !acceptedEmails.has(e))
-      );
-
-      // 3. Project members
+      // 2. Project members
       const memberEmails = new Set(
         (Array.isArray(members) ? members : [])
           .map((m) => (m.email || m.user_email || '').toLowerCase().trim())
           .filter(Boolean)
       );
+
+      // 3. Pending invitations (strictly excluding any already accepted or member advisors)
+      const pendingEmails = new Set();
+      allInvites.forEach((inv) => {
+        const em = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || inv.advisor?.email || '').toLowerCase().trim();
+        if (em && !acceptedEmails.has(em) && !memberEmails.has(em)) {
+          const st = (inv.invitation_status || inv.status || inv.state || 'PENDING').toUpperCase();
+          if (st === 'PENDING' || st === 'INVITED') {
+            pendingEmails.add(em);
+          }
+        }
+      });
 
       if (Array.isArray(live)) {
         setAdvisors(

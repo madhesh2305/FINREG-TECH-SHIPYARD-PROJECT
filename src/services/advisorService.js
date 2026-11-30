@@ -421,12 +421,15 @@ export async function getProjectAdvisorInvitations(projectId = null) {
   const merged = [];
 
   for (const inv of remoteList) {
-    const em = (inv.advisor_email || inv.email || '').toLowerCase().trim();
+    const em = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || inv.advisor?.email || '').toLowerCase().trim();
     if (em) seenEmails.add(em);
+    const rawSt = (inv.invitation_status || inv.status || inv.state || 'PENDING').toUpperCase();
+    const isAcc = rawSt === 'ACCEPTED' || inv.is_accepted === true || inv.accepted === true;
     merged.push({
       ...inv,
-      invitation_status: inv.invitation_status || inv.status || 'PENDING',
-      status: inv.status || inv.invitation_status || 'PENDING',
+      advisor_email: em || inv.advisor_email,
+      invitation_status: isAcc ? 'ACCEPTED' : rawSt,
+      status: isAcc ? 'ACCEPTED' : rawSt,
     });
   }
 
@@ -456,14 +459,6 @@ export async function getAdvisorInboxInvitations(advisorEmail = null) {
   } catch (err) {
     // Backend endpoint fallback
   }
-
-  // Also query project 1 advisor-invitations if live backend is online
-  try {
-    const projInv = await apiCall('/projects/1/advisor-invitations', 'GET');
-    if (Array.isArray(projInv)) {
-      remoteList = [...remoteList, ...projInv];
-    }
-  } catch (_) {}
 
   // Determine current logged-in advisor email
   let currentEmail = (advisorEmail || '').toLowerCase().trim();
@@ -702,25 +697,25 @@ export async function getProjectAdvice(projectId, statusFilter = null) {
 }
 
 /**
- * Updates advisory review or status transition
+ * Updates advisory review or status transition: PATCH /projects/{projectId}/advice/{adviceId}
+ * (ADV-STATUS-02: Propagates backend errors without simulating client success on 404/failure)
  */
 export async function updateProjectAdvice(projectId, adviceId, payload) {
+  const result = await apiCall(`/projects/${projectId}/advice/${adviceId}`, 'PATCH', payload);
+
+  // Synchronize local cache only upon verified backend success
   try {
-    return await apiCall(`/projects/${projectId}/advice/${adviceId}`, 'PATCH', payload);
-  } catch (err) {
-    // Update local cache
-    try {
-      const key = `finreg_project_advice_${projectId}`;
-      const raw = localStorage.getItem(key);
-      if (raw) {
-        const list = JSON.parse(raw).map((item) =>
-          String(item.advice_id || item.id) === String(adviceId)
-            ? { ...item, ...payload, display_status: payload.advice_status === 'REVIEWED' ? 'Accepted' : 'Pending Review' }
-            : item
-        );
-        localStorage.setItem(key, JSON.stringify(list));
-      }
-    } catch (_) {}
-    return { success: true, advice_id: adviceId, ...payload };
-  }
+    const key = `finreg_project_advice_${projectId}`;
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const list = JSON.parse(raw).map((item) =>
+        String(item.advice_id || item.id) === String(adviceId)
+          ? { ...item, ...payload, display_status: payload.advice_status === 'REVIEWED' ? 'Accepted' : 'Pending Review' }
+          : item
+      );
+      localStorage.setItem(key, JSON.stringify(list));
+    }
+  } catch (_) {}
+
+  return result || { success: true, advice_id: adviceId, ...payload };
 }
