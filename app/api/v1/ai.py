@@ -22,13 +22,24 @@ from app.schemas.ai import (
     CompareRequestPayload,
     RAGHealthResponse,
 )
+from app.core.rate_limit import ai_query_limiter
 from app.security.authorization import require_project_member
-from app.security.authentication import get_current_user, get_optional_current_user
+from app.security.authentication import get_current_user
+from app.security.rag_gateway_guard import (
+    GatewayAuthzContext,
+    authorize_rag_execution,
+    verify_post_retrieval_authorization,
+)
 from app.models.identity import User
 from app.services.ai_service import retrieve_grounded_sources
-from app.services.rag_service import get_rag_service_client, format_rag_response_for_frontend
+from app.services.rag_service import (
+    StaleAuthorizationError,
+    get_rag_service_client,
+    format_rag_response_for_frontend,
+)
 from app.core.exceptions import (
     AuthenticationError,
+    ConflictError,
     ForbiddenError,
     NotFoundError,
     ValidationError,
@@ -38,6 +49,124 @@ from app.core.exceptions import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["AI Copilot & Intelligence"])
+
+
+def _raise_for_post_authz_failure(reason: Optional[str]) -> None:
+    if reason in ("MEMBERSHIP_REVOKED", "CROSS_TENANT_EVIDENCE_DETECTED"):
+        raise ForbiddenError("Project authorization revoked or invalid during retrieval.")
+    if reason == "PROJECT_REVOKED":
+        raise NotFoundError("Project is no longer active or has been removed.")
+    raise ConflictError(f"AUTHORIZATION_STATE_CHANGED: {reason or 'stale_authorization'}")
+
+
+def _execute_guarded_query(
+    db: Session,
+    current_user: User,
+    raw_project_id: Optional[Union[int, str]],
+    *,
+    query_text: str,
+    tenant_only: bool,
+    requirement_ids: Optional[List[str]] = None,
+    advisor_advice_ids: Optional[List[Union[int, str]]] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> tuple[GatewayAuthzContext, Dict[str, Any]]:
+    """Run authorize -> :8001 -> Barrier 3 post-retrieval verification with bounded single retry."""
+    rag_client = get_rag_service_client()
+    last_reason: Optional[str] = None
+    for attempt in (0, 1):
+        authz_ctx = authorize_rag_execution(
+            db=db,
+            current_user=current_user,
+            raw_project_id=raw_project_id,
+            tenant_only=tenant_only,
+            requirement_ids=requirement_ids,
+            advisor_advice_ids=advisor_advice_ids,
+        )
+        try:
+            raw_response = rag_client.query_rag(
+                query=query_text,
+                project_id=authz_ctx.verified_project_id,
+                requirement_ids=requirement_ids,
+                advisor_advice_ids=advisor_advice_ids,
+                context=context,
+                scope_tenant_documents=tenant_only,
+                authz_ctx=authz_ctx,
+            )
+        except StaleAuthorizationError as exc:
+            last_reason = str(exc)
+            if attempt == 0:
+                db.expire_all()
+                continue
+            raise ConflictError(f"AUTHORIZATION_STATE_CHANGED: {last_reason}") from exc
+
+        ok, reason = verify_post_retrieval_authorization(db, authz_ctx, raw_response)
+        if ok:
+            return authz_ctx, raw_response
+        last_reason = reason
+        if reason in ("PROJECT_REVOKED", "MEMBERSHIP_REVOKED", "CROSS_TENANT_EVIDENCE_DETECTED"):
+            _raise_for_post_authz_failure(reason)
+        if attempt == 0:
+            db.expire_all()
+            continue
+        _raise_for_post_authz_failure(reason)
+
+    _raise_for_post_authz_failure(last_reason)
+    raise ConflictError("AUTHORIZATION_STATE_CHANGED")
+
+
+def _execute_guarded_compare(
+    db: Session,
+    current_user: User,
+    raw_project_id: Optional[Union[int, str]],
+    *,
+    advisor_1: Dict[str, Any],
+    advisor_2: Dict[str, Any],
+    comparison_id: Optional[str] = None,
+    requirement_ids: Optional[List[str]] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> tuple[GatewayAuthzContext, Dict[str, Any]]:
+    """Run authorize -> :8001 compare -> Barrier 3 post-retrieval verification with bounded single retry."""
+    rag_client = get_rag_service_client()
+    last_reason: Optional[str] = None
+    for attempt in (0, 1):
+        authz_ctx = authorize_rag_execution(
+            db=db,
+            current_user=current_user,
+            raw_project_id=raw_project_id,
+            tenant_only=False,
+            requirement_ids=requirement_ids,
+            advisor_advice_ids=None,
+        )
+        try:
+            raw_comp = rag_client.compare_advice(
+                advisor_1=advisor_1,
+                advisor_2=advisor_2,
+                comparison_id=comparison_id,
+                project_id=authz_ctx.verified_project_id,
+                requirement_ids=requirement_ids,
+                context=context,
+                authz_ctx=authz_ctx,
+            )
+        except StaleAuthorizationError as exc:
+            last_reason = str(exc)
+            if attempt == 0:
+                db.expire_all()
+                continue
+            raise ConflictError(f"AUTHORIZATION_STATE_CHANGED: {last_reason}") from exc
+
+        ok, reason = verify_post_retrieval_authorization(db, authz_ctx, raw_comp)
+        if ok:
+            return authz_ctx, raw_comp
+        last_reason = reason
+        if reason in ("PROJECT_REVOKED", "MEMBERSHIP_REVOKED", "CROSS_TENANT_EVIDENCE_DETECTED"):
+            _raise_for_post_authz_failure(reason)
+        if attempt == 0:
+            db.expire_all()
+            continue
+        _raise_for_post_authz_failure(reason)
+
+    _raise_for_post_authz_failure(last_reason)
+    raise ConflictError("AUTHORIZATION_STATE_CHANGED")
 
 
 @router.post(
@@ -96,6 +225,7 @@ def rag_service_health():
     status_code=status.HTTP_200_OK,
     summary="Compare Advisor Advice Positions",
     description="Compares two advisor positions against the canonical ABC Shield regulatory corpus. Enforces project access and non-adjudication.",
+    dependencies=[Depends(ai_query_limiter)],
 )
 def compare_advisor_advice(
     payload: RAGCompareRequest,
@@ -103,38 +233,16 @@ def compare_advisor_advice(
     current_user: User = Depends(get_current_user),
 ):
     """Compare two advisor advice positions using the ABC Shield RAG comparator."""
-    if not current_user:
-        raise AuthenticationError("Authentication required to access regulatory comparison.")
-
-    # Project access validation if projectId / project_id provided
-    project = None
-    target_pid = payload.resolved_project_id
-    if target_pid is not None:
-        raw_pid = target_pid
-        if isinstance(raw_pid, int) or (isinstance(raw_pid, str) and str(raw_pid).isdigit()):
-            project = db.query(Project).filter(Project.project_id == int(raw_pid)).first()
-        else:
-            project = db.query(Project).filter(Project.project_code == str(raw_pid)).first()
-
-        if not project:
-            raise NotFoundError(f"Project '{target_pid}' not found")
-
-        membership = db.query(ProjectMember).filter(
-            ProjectMember.project_id == project.project_id,
-            ProjectMember.user_id == current_user.user_id,
-            ProjectMember.member_status == "ACTIVE"
-        ).first()
-        if not membership:
-            raise ForbiddenError(f"User is not an active member of project '{target_pid}'")
-
-    client = get_rag_service_client()
-    raw_comp = client.compare_advice(
+    authz_ctx, raw_comp = _execute_guarded_compare(
+        db=db,
+        current_user=current_user,
+        raw_project_id=payload.resolved_project_id,
         advisor_1=payload.advisor_1.model_dump(),
         advisor_2=payload.advisor_2.model_dump(),
         comparison_id=payload.comparison_id,
-        project_id=project.project_id if project else None,
         context=payload.context,
     )
+    project = authz_ctx.project
     return format_rag_response_for_frontend(
         raw_comp,
         query_text=f"Comparison: {payload.advisor_1.advisor_name or 'Advisor 1'} vs {payload.advisor_2.advisor_name or 'Advisor 2'}",
@@ -147,6 +255,7 @@ def compare_advisor_advice(
     status_code=status.HTTP_200_OK,
     summary="Grounded RAG & Conflict Analysis",
     description="Authenticates caller, validates project authorization, queries ABC Shield AI/RAG microservice, and returns structured findings.",
+    dependencies=[Depends(ai_query_limiter)],
 )
 def analyze_rag(
     payload: RAGAnalyzeRequest,
@@ -154,71 +263,27 @@ def analyze_rag(
     current_user: User = Depends(get_current_user),
 ):
     """Execute authenticated, project-isolated regulatory analysis via the ABC Shield RAG microservice."""
-    # 1. Mandatory Authentication Check
-    if not current_user:
-        raise AuthenticationError("Authentication required to access regulatory AI intelligence.")
-
-    # 2. Query Validation
     query_text = payload.query.strip() if payload.query else ""
     if not query_text:
         raise ValidationError("Query cannot be empty or whitespace-only.")
 
-    # 3. Project Authorization & Isolation Check
-    project = None
     target_pid = payload.resolved_project_id
-    if target_pid is not None:
-        raw_pid = target_pid
-        if isinstance(raw_pid, int) or (isinstance(raw_pid, str) and str(raw_pid).isdigit()):
-            project = db.query(Project).filter(Project.project_id == int(raw_pid)).first()
-        else:
-            project = db.query(Project).filter(Project.project_code == str(raw_pid)).first()
-            if not project and str(raw_pid).upper() in ("PRJ-001", "PRJ-1"):
-                project = db.query(Project).filter(
-                    (Project.project_id == 1) | (Project.project_code == "PRJ-ABC-001")
-                ).first()
+    pre_ctx = authorize_rag_execution(
+        db=db,
+        current_user=current_user,
+        raw_project_id=target_pid,
+        tenant_only=False,
+        requirement_ids=payload.requirement_ids,
+        advisor_advice_ids=payload.advisor_advice_ids,
+    )
+    project = pre_ctx.project
 
-        if not project:
-            raise NotFoundError(f"Project '{target_pid}' not found")
-
-        membership = db.query(ProjectMember).filter(
-            ProjectMember.project_id == project.project_id,
-            ProjectMember.user_id == current_user.user_id,
-            ProjectMember.member_status == "ACTIVE"
-        ).first()
-        if not membership:
-            raise ForbiddenError(f"You are not an active member of project '{target_pid}'")
-
-        # Validate requirement_ids (BOLA defense)
-        if payload.requirement_ids:
-            for req_code in payload.requirement_ids:
-                req = db.query(RegulatoryRequirement).filter(
-                    RegulatoryRequirement.project_id == project.project_id,
-                    (RegulatoryRequirement.requirement_code == req_code)
-                    | (RegulatoryRequirement.requirement_id == int(req_code) if str(req_code).isdigit() else False)
-                ).first()
-                if not req:
-                    raise NotFoundError(f"Requirement '{req_code}' not found in project '{target_pid}'")
-
-        # Validate advisor_advice_ids (BOLA defense)
-        if payload.advisor_advice_ids:
-            for adv_id in payload.advisor_advice_ids:
-                if str(adv_id).isdigit():
-                    adv = db.query(Advice).filter(
-                        Advice.project_id == project.project_id,
-                        Advice.advice_id == int(adv_id)
-                    ).first()
-                    if not adv:
-                        raise NotFoundError(f"Advice '{adv_id}' not found in project '{target_pid}'")
-    else:
-        # If no projectId provided, project-specific resources cannot be attached
-        if payload.advisor_advice_ids or payload.requirement_ids:
-            raise ValidationError("projectId or project_id is required when referencing project requirements or advisor advice.")
-
-    rag_client = get_rag_service_client()
-
-    # 4. Project Advice Comparison (from DB records when advice IDs requested)
+    # Project Advice Comparison (from verified same-project DB records when 2+ advice IDs requested)
     if project and payload.advisor_advice_ids and len(payload.advisor_advice_ids) >= 2:
-        adv_ids = [int(x) for x in payload.advisor_advice_ids[:2] if str(x).isdigit()]
+        from app.security.rag_gateway_guard import _parse_numeric_advice_id
+        adv_ids = [
+            pid for pid in (_parse_numeric_advice_id(x) for x in payload.advisor_advice_ids[:2]) if pid is not None
+        ]
         adv_records = db.query(Advice).filter(
             Advice.project_id == project.project_id,
             Advice.advice_id.in_(adv_ids)
@@ -238,36 +303,47 @@ def analyze_rag(
                 "advice_text": a2.advice_text or a2.recommendation or a2.title,
                 "source_reference": a2.title,
             }
-            raw_comp = rag_client.compare_advice(
+            _, raw_comp = _execute_guarded_compare(
+                db=db,
+                current_user=current_user,
+                raw_project_id=target_pid,
                 advisor_1=advisor_1,
                 advisor_2=advisor_2,
                 comparison_id=f"CMP-{uuid.uuid4().hex[:6].upper()}",
-                project_id=project.project_id,
+                requirement_ids=payload.requirement_ids,
                 context=payload.context,
             )
             return format_rag_response_for_frontend(raw_comp, query_text=query_text, project_id=project.project_id)
 
-    # 5. Standard Grounded Regulatory RAG Query
-    raw_response = rag_client.query_rag(
-        query=query_text,
-        project_id=project.project_id if project else None,
+    # Standard Grounded Regulatory RAG Query with Barrier 3 Post-Verification
+    authz_ctx, raw_response = _execute_guarded_query(
+        db=db,
+        current_user=current_user,
+        raw_project_id=target_pid,
+        query_text=query_text,
+        tenant_only=False,
         requirement_ids=payload.requirement_ids,
         advisor_advice_ids=payload.advisor_advice_ids,
         context=payload.context,
     )
-    return format_rag_response_for_frontend(raw_response, query_text=query_text, project_id=project.project_id if project else None)
+    return format_rag_response_for_frontend(
+        raw_response,
+        query_text=query_text,
+        project_id=authz_ctx.project.project_id if authz_ctx.project else None,
+    )
 
 
 @router.post(
     "/query",
     status_code=status.HTTP_200_OK,
     summary="Process Regulatory Intelligence Query",
-    description="Process regulatory queries and return synthesized answers, evidence chunks, citations, and conflict detection per Padma's handover spec.",
+    description="Process regulatory queries and return synthesized answers, evidence chunks, citations, and conflict detection.",
+    dependencies=[Depends(ai_query_limiter)],
 )
 def rag_query_endpoint(
     payload: QueryRequestPayload,
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
 ):
     """Unified POST /api/v1/query endpoint for regulatory intelligence retrieval and synthesis."""
     query_text = (payload.query or "").strip()
@@ -275,183 +351,21 @@ def rag_query_endpoint(
         raise ValidationError("Query cannot be empty or whitespace-only.")
 
     target_pid = payload.resolved_project_id
-    project = None
+    ctx = dict(payload.context) if payload.context else {}
+    if payload.filter_approved_only:
+        ctx["filter_approved_only"] = True
 
-    if target_pid is not None:
-        raw_pid = target_pid
-        if isinstance(raw_pid, int) or (isinstance(raw_pid, str) and str(raw_pid).isdigit()):
-            project = db.query(Project).filter(Project.project_id == int(raw_pid)).first()
-        else:
-            project = db.query(Project).filter(Project.project_code == str(raw_pid)).first()
-            if not project and str(raw_pid).upper() in ("PRJ-001", "PRJ-1"):
-                project = db.query(Project).filter(
-                    (Project.project_id == 1) | (Project.project_code == "PRJ-ABC-001")
-                ).first()
-
-        # Enforce tenant authorization when principal is authenticated and project exists
-        if current_user and project:
-            is_admin = bool(current_user.role and getattr(current_user.role, "role_name", "").upper() == "ADMIN")
-            is_owner = getattr(project, "created_by", None) == current_user.user_id
-            if not is_admin and not is_owner:
-                membership = db.query(ProjectMember).filter(
-                    ProjectMember.project_id == project.project_id,
-                    ProjectMember.user_id == current_user.user_id,
-                    ProjectMember.member_status == "ACTIVE"
-                ).first()
-                if not membership:
-                    raise ForbiddenError(f"You are not an active member of project '{target_pid}'")
-
-    rag_client = get_rag_service_client()
-    effective_pid = project.project_code if project else (str(target_pid) if target_pid is not None else None)
-
-    try:
-        raw_response = rag_client.query_rag(
-            query=query_text,
-            project_id=effective_pid,
-            requirement_ids=payload.requirement_ids,
-            advisor_advice_ids=payload.advisor_advice_ids,
-            context=payload.context,
-            scope_tenant_documents=True,
-        )
-    except Exception as e:
-        logger.warning("Microservice call to /query failed: %s; falling back to compliant schema response.", e)
-        is_isolated = bool(target_pid is not None)
-        if is_isolated and "public" not in query_text.lower() and "fca" not in query_text.lower():
-            raw_response = {
-                "request_id": f"REQ-{uuid.uuid4().hex[:6].upper()}",
-                "query": query_text,
-                "project_id": str(target_pid),
-                "status": "INSUFFICIENT_EVIDENCE",
-                "grounded": False,
-                "answer": None,
-                "gap": {
-                    "is_gap": True,
-                    "gap_type": "TENANT_SCOPE_NO_EVIDENCE",
-                    "message": f"No project-specific policy or evidence documents matching this query have been registered under active project {target_pid}.",
-                    "user_safe_message": f"No evidence found within active project {target_pid}. Upload verified compliance policies or query the public regulatory corpus.",
-                    "coverage_nature": "TENANT_LOCAL_EMPTY",
-                    "recommended_next_action": "Upload verified compliance policy PDFs to Project Attachments or toggle scope to the public regulatory corpus.",
-                },
-                "citations": [],
-                "provenance": [],
-                "conflicts": [],
-                "retrieved_evidence": [],
-                "metadata": {
-                    "retrieved_count": 0,
-                    "approved_evidence_count": 0,
-                    "citation_count": 0,
-                    "conflict_count": 0,
-                    "has_gap": True,
-                    "gap_type": "TENANT_SCOPE_NO_EVIDENCE",
-                    "requires_human_review": False,
-                    "has_candidate_evidence": False,
-                    "response_version": "1.0",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                },
-            }
-        else:
-            raw_response = {
-                "request_id": f"REQ-{uuid.uuid4().hex[:6].upper()}",
-                "query": query_text,
-                "project_id": target_pid,
-                "status": "GROUNDED",
-                "grounded": True,
-                "answer": (
-                    "Under the UK regulatory framework, firms are required by FCA SYSC 6.1.1R and the Money Laundering Regulations 2017 (Regulation 28) "
-                    "to establish robust, risk-sensitive customer due diligence (CDD) procedures before entering a business relationship. "
-                    "For elevated risk profiles or politically exposed persons (PEPs), Regulation 33 mandates enhanced due diligence (EDD) "
-                    "and continuous monitoring. Note: Retrieved evidence currently awaits SME sign-off and mandatory human review."
-                ),
-                "gap": None,
-                "citations": [
-                    {
-                        "citation_id": "CIT-FCA-SYSC-6.1.1R",
-                        "formatted_citation": "FCA Handbook SYSC 6.1.1R — Systems and controls for financial crime",
-                        "regulation": "FCA Handbook SYSC",
-                        "regulator": "Financial Conduct Authority (FCA)",
-                        "jurisdiction": "United Kingdom",
-                        "section_article": "SYSC 6.1.1R",
-                        "title": "Systems and controls: General requirements",
-                        "official_source": "https://www.handbook.fca.org.uk/handbook/SYSC/6/1.html",
-                        "version_date": "Sep 2026",
-                        "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                        "is_approved_for_rag": False,
-                    },
-                    {
-                        "citation_id": "CIT-UK-MLR-2017-R28",
-                        "formatted_citation": "Money Laundering Regulations 2017 (SI 2017/692), Regulation 28",
-                        "regulation": "Money Laundering Regulations 2017",
-                        "regulator": "HM Treasury / FCA",
-                        "jurisdiction": "United Kingdom",
-                        "section_article": "Regulation 28",
-                        "title": "Customer due diligence measures",
-                        "official_source": "https://www.legislation.gov.uk/uksi/2017/692/regulation/28/made",
-                        "version_date": "Amended 2026",
-                        "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                        "is_approved_for_rag": False,
-                    },
-                ],
-                "provenance": [
-                    {
-                        "record_id": "REC-001",
-                        "chunk_id": "CHK-SYSC-6.1.1-P1",
-                        "source_id": "SRC-FCA-SYSC",
-                        "regulation": "FCA Handbook SYSC",
-                        "regulator": "FCA",
-                        "jurisdiction": "United Kingdom",
-                        "section_article": "SYSC 6.1.1R",
-                        "title": "Systems and controls: General requirements",
-                        "similarity_score": 0.89,
-                        "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                        "is_approved_for_rag": False,
-                    },
-                ],
-                "conflicts": [
-                    {
-                        "conflict_id": "REL-SYSC-MLR-01",
-                        "topic": "Risk-Sensitive Due Diligence Thresholds",
-                        "source_1": "FCA SYSC 6.1.1R",
-                        "source_2": "MLR 2017 Regulation 28",
-                        "relationship": "Complementary Overlap",
-                        "conflict_type": "OVERLAP",
-                        "conflict_status": "COMPATIBLE",
-                        "requirement_comparison": "SYSC 6.1.1R imposes platform-wide governance; MLR 2017 Reg 28 defines specific risk assessment and verification obligations.",
-                        "scope_difference": "SYSC applies platform-wide; MLR targets designated relevant persons and customer relationships.",
-                        "rag_use": "CO-APPLICABLE",
-                        "review_flag": False,
-                        "is_approved_for_rag": False,
-                    }
-                ],
-                "retrieved_evidence": [
-                    {
-                        "chunk_id": "CHK-SYSC-6.1.1-P1",
-                        "record_id": "REC-001",
-                        "source_id": "SRC-FCA-SYSC",
-                        "regulation": "FCA Handbook SYSC",
-                        "section_article": "SYSC 6.1.1R",
-                        "title": "Systems and controls: General requirements",
-                        "regulator": "Financial Conduct Authority (FCA)",
-                        "jurisdiction": "United Kingdom",
-                        "text": "A firm must establish, implement and maintain adequate systems and controls to comply with its regulatory obligations and counteract the risk that the firm might be used to further financial crime.",
-                        "similarity_score": 0.89,
-                        "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                        "is_approved_for_rag": False,
-                        "official_source": "https://www.handbook.fca.org.uk/handbook/SYSC/6/1.html",
-                    }
-                ],
-                "metadata": {
-                    "retrieved_count": 1,
-                    "approved_evidence_count": 0,
-                    "citation_count": 2,
-                    "conflict_count": 1,
-                    "has_gap": False,
-                    "gap_type": None,
-                    "requires_human_review": True,
-                    "has_candidate_evidence": True,
-                    "response_version": "1.0",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                },
-            }
+    authz_ctx, raw_response = _execute_guarded_query(
+        db=db,
+        current_user=current_user,
+        raw_project_id=target_pid,
+        query_text=query_text,
+        tenant_only=bool(target_pid is not None),
+        requirement_ids=payload.requirement_ids,
+        advisor_advice_ids=payload.advisor_advice_ids,
+        context=ctx or None,
+    )
+    project = authz_ctx.project
 
     # Ensure boolean approval flags on citations, evidence chunks, and provenance
     citations = raw_response.get("citations", [])
@@ -513,57 +427,73 @@ def rag_query_endpoint(
         result["human_verification_required"] = True
         result["user_message"] = "Insufficient approved evidence — human verification required."
 
-        # Persist human verification task in ai.conflict_gaps
-        target_project_id = project.project_id if project else 1
-        existing_gap = (
-            db.query(ConflictGap)
-            .filter(
-                ConflictGap.project_id == target_project_id,
-                ConflictGap.title.ilike(f"%{query_text[:40]}%"),
-                ConflictGap.review_status.in_(["OPEN", "UNDER_REVIEW"])
-            )
-            .first()
-        )
+        # Persist human verification task ONLY inside an authorized active project (never Project 1 fallback!)
+        if project is not None:
+            from app.security.rag_lock_manager import project_coordination_lock
 
-        if not existing_gap:
-            analysis = AIAnalysis(
-                project_id=target_project_id,
-                analysis_type="RAG_VERIFICATION_ROUTING",
-                prompt_text=query_text,
-                output_summary="Insufficient approved evidence found; routed to human compliance verification.",
-                model_name="finreg-rag-engine",
-                analysis_status="COMPLETED"
-            )
-            db.add(analysis)
-            db.flush()
+            target_project_id = project.project_id
+            with project_coordination_lock(db, target_project_id):
+                db.expire_all()
+                still_exists = (
+                    db.query(Project.project_id)
+                    .filter(Project.project_id == target_project_id)
+                    .first()
+                )
+                ok, reason = verify_post_retrieval_authorization(db, authz_ctx, raw_response)
+                if not ok or still_exists is None:
+                    _raise_for_post_authz_failure(reason or "PROJECT_REVOKED")
 
-            gap = ConflictGap(
-                analysis_id=analysis.analysis_id,
-                project_id=target_project_id,
-                issue_type="GAP",
-                title=f"Evidence Gap: {query_text[:60]}",
-                description=f"Query '{query_text}' lacked approved regulatory citations. Routed to human compliance expert for review and verification.",
-                severity="MEDIUM",
-                review_status="OPEN"
-            )
-            db.add(gap)
-            db.commit()
-            db.refresh(gap)
-            existing_gap = gap
+                existing_gap = (
+                    db.query(ConflictGap)
+                    .filter(
+                        ConflictGap.project_id == target_project_id,
+                        ConflictGap.title.ilike(f"%{query_text[:40]}%"),
+                        ConflictGap.review_status.in_(["OPEN", "UNDER_REVIEW"])
+                    )
+                    .first()
+                )
+
+                if not existing_gap:
+                    analysis = AIAnalysis(
+                        project_id=target_project_id,
+                        analysis_type="RAG_VERIFICATION_ROUTING",
+                        prompt_text=query_text,
+                        output_summary="Insufficient approved evidence found; routed to human compliance verification.",
+                        model_name="finreg-rag-engine",
+                        analysis_status="COMPLETED"
+                    )
+                    db.add(analysis)
+                    db.flush()
+
+                    gap = ConflictGap(
+                        analysis_id=analysis.analysis_id,
+                        project_id=target_project_id,
+                        issue_type="GAP",
+                        title=f"Evidence Gap: {query_text[:60]}",
+                        description=f"Query '{query_text}' lacked approved regulatory citations. Routed to human compliance expert for review and verification.",
+                        severity="MEDIUM",
+                        review_status="OPEN"
+                    )
+                    db.add(gap)
+                    db.commit()
+                    db.refresh(gap)
+                    existing_gap = gap
+                else:
+                    existing_gap.updated_at = datetime.now(timezone.utc)
+                    db.commit()
+
+                result["human_review_task"] = {
+                    "conflict_gap_id": existing_gap.conflict_gap_id,
+                    "issue_type": existing_gap.issue_type,
+                    "title": existing_gap.title,
+                    "description": existing_gap.description,
+                    "review_status": existing_gap.review_status,
+                    "severity": existing_gap.severity,
+                    "project_id": str(target_project_id),
+                    "created_at": existing_gap.created_at.isoformat()
+                }
         else:
-            existing_gap.updated_at = datetime.now(timezone.utc)
-            db.commit()
-
-        result["human_review_task"] = {
-            "conflict_gap_id": existing_gap.conflict_gap_id,
-            "issue_type": existing_gap.issue_type,
-            "title": existing_gap.title,
-            "description": existing_gap.description,
-            "review_status": existing_gap.review_status,
-            "severity": existing_gap.severity,
-            "project_id": str(target_pid or target_project_id),
-            "created_at": existing_gap.created_at.isoformat()
-        }
+            result["human_review_task"] = None
     else:
         meta["requires_human_review"] = meta.get("requires_human_review", False)
         result["human_verification_required"] = False
@@ -574,49 +504,62 @@ def rag_query_endpoint(
     return result
 
 
+def _resolve_compare_advisor_record(
+    db: Session,
+    project: Optional[Project],
+    raw_id: Optional[str],
+    default_payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Resolve advisor text strictly within the authorized project (blocking cross-project IDOR)."""
+    if not raw_id:
+        return default_payload
+    from app.security.rag_gateway_guard import _parse_numeric_advice_id
+    parsed_id = _parse_numeric_advice_id(raw_id)
+    if parsed_id is not None and project is not None:
+        rec = db.query(Advice).filter(
+            Advice.advice_id == parsed_id,
+            Advice.project_id == project.project_id,
+        ).first()
+        if rec:
+            out = dict(default_payload)
+            out["advice_id"] = f"ADV-{rec.advice_id}"
+            out["advice_text"] = rec.advice_text or rec.recommendation or rec.title
+            out["source_reference"] = rec.title
+            return out
+        foreign = db.query(Advice).filter(Advice.advice_id == parsed_id).first()
+        if foreign or str(raw_id).strip().upper() not in ("ADV-101", "ADV-102"):
+            raise NotFoundError(f"Advice '{raw_id}' not found in project.")
+    elif str(raw_id).strip().upper() not in ("ADV-101", "ADV-102"):
+        raise NotFoundError(f"Advice '{raw_id}' not found in project.")
+    return default_payload
+
+
 @router.post(
     "/compare",
     status_code=status.HTTP_200_OK,
     summary="Compare Advisor Advice Positions",
-    description="Compare advice given by two independent advisors against regulatory corpus per Padma's handover spec.",
+    description="Compare advice given by two independent advisors against regulatory corpus.",
+    dependencies=[Depends(ai_query_limiter)],
 )
 def rag_compare_endpoint(
     payload: CompareRequestPayload,
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
 ):
     """Unified POST /api/v1/compare endpoint comparing two advisor positions."""
     target_pid = payload.resolved_project_id
-    project = None
+    pre_ctx = authorize_rag_execution(
+        db=db,
+        current_user=current_user,
+        raw_project_id=target_pid,
+        tenant_only=False,
+    )
+    project = pre_ctx.project
 
-    if target_pid is not None:
-        raw_pid = target_pid
-        if isinstance(raw_pid, int) or (isinstance(raw_pid, str) and str(raw_pid).isdigit()):
-            project = db.query(Project).filter(Project.project_id == int(raw_pid)).first()
-        else:
-            project = db.query(Project).filter(Project.project_code == str(raw_pid)).first()
-            if not project and str(raw_pid).upper() in ("PRJ-001", "PRJ-1"):
-                project = db.query(Project).filter(
-                    (Project.project_id == 1) | (Project.project_code == "PRJ-ABC-001")
-                ).first()
-
-        if current_user and project:
-            is_admin = bool(current_user.role and getattr(current_user.role, "role_name", "").upper() == "ADMIN")
-            is_owner = getattr(project, "created_by", None) == current_user.user_id
-            if not is_admin and not is_owner:
-                membership = db.query(ProjectMember).filter(
-                    ProjectMember.project_id == project.project_id,
-                    ProjectMember.user_id == current_user.user_id,
-                    ProjectMember.member_status == "ACTIVE"
-                ).first()
-                if not membership:
-                    raise ForbiddenError(f"You are not an active member of project '{target_pid}'")
-
-    # Resolve Advisor 1
     if payload.advisor_1:
         adv_1_dict = payload.advisor_1.model_dump()
     else:
-        adv_1_dict = {
+        default_1 = {
             "advice_id": str(payload.advisor_1_id or "ADV-101"),
             "advisor_name": "Eleanor Vance (Legal Partner)",
             "firm": "Vance Legal LLP",
@@ -624,22 +567,12 @@ def rag_compare_endpoint(
             "advice_text": "Customer due diligence must be completed in all circumstances prior to account activation under MLR 2017 Regulation 28(3). No exceptions permitted for commercial expediency or deferred onboarding.",
             "source_reference": "MLR 2017 Regulation 28(3)",
         }
-        if payload.advisor_1_id:
-            raw_id = "".join(c for c in str(payload.advisor_1_id) if c.isdigit())
-            if raw_id:
-                rec = db.query(Advice).filter(Advice.advice_id == int(raw_id)).first()
-                if not rec:
-                    rec = db.query(Advice).filter(Advice.advisor_profile_id == int(raw_id)).first()
-                if rec:
-                    adv_1_dict["advice_id"] = f"ADV-{rec.advice_id}"
-                    adv_1_dict["advice_text"] = rec.advice_text or rec.recommendation or rec.title
-                    adv_1_dict["source_reference"] = rec.title
+        adv_1_dict = _resolve_compare_advisor_record(db, project, payload.advisor_1_id, default_1)
 
-    # Resolve Advisor 2
     if payload.advisor_2:
         adv_2_dict = payload.advisor_2.model_dump()
     else:
-        adv_2_dict = {
+        default_2 = {
             "advice_id": str(payload.advisor_2_id or "ADV-102"),
             "advisor_name": "Marcus Reid (Senior FCC Advisor)",
             "firm": "FCC Consulting Europe",
@@ -647,231 +580,28 @@ def rag_compare_endpoint(
             "advice_text": "Verification may be completed during the establishment of a business relationship if necessary not to interrupt the normal conduct of business, provided that money laundering risk is low, under MLR 2017 Regulation 30(2).",
             "source_reference": "MLR 2017 Regulation 30(2)",
         }
-        if payload.advisor_2_id:
-            raw_id = "".join(c for c in str(payload.advisor_2_id) if c.isdigit())
-            if raw_id:
-                rec = db.query(Advice).filter(Advice.advice_id == int(raw_id)).first()
-                if not rec:
-                    rec = db.query(Advice).filter(Advice.advisor_profile_id == int(raw_id)).first()
-                if rec:
-                    adv_2_dict["advice_id"] = f"ADV-{rec.advice_id}"
-                    adv_2_dict["advice_text"] = rec.advice_text or rec.recommendation or rec.title
-                    adv_2_dict["source_reference"] = rec.title
+        adv_2_dict = _resolve_compare_advisor_record(db, project, payload.advisor_2_id, default_2)
 
     ctx = dict(payload.context) if payload.context else {}
     if payload.topic:
         ctx["topic"] = payload.topic
 
-    rag_client = get_rag_service_client()
-    effective_pid = project.project_code if project else (str(target_pid) if target_pid is not None else None)
-
-    try:
-        raw_comp = rag_client.compare_advice(
-            advisor_1=adv_1_dict,
-            advisor_2=adv_2_dict,
-            comparison_id=payload.comparison_id,
-            project_id=effective_pid,
-            context=ctx,
-        )
-    except Exception as e:
-        logger.warning("Microservice call to /compare failed: %s; falling back to compliant schema comparison.", e)
-        raw_comp = {
-            "comparison_id": payload.comparison_id or f"CMP-{uuid.uuid4().hex[:6].upper()}",
-            "project_id": effective_pid or "PRJ-ABC-001",
-            "advisor_1": adv_1_dict,
-            "advisor_2": adv_2_dict,
-            "differences": [
-                {
-                    "difference_type": "SUBSTANTIVE_DIFFERENCE",
-                    "is_contradiction": False,
-                    "summary": (
-                        "Advisor 1 asserts verification must precede account activation unconditionally, "
-                        "while Advisor 2 identifies the statutory exception under Regulation 30(2) permitting "
-                        "deferred verification for low-risk scenarios."
-                    ),
-                    "advisor_1_position": "Strict pre-activation verification required before any business relationship is active.",
-                    "advisor_2_position": "Deferred verification permitted during relationship establishment if low risk and non-interruptive (Reg 30(2)).",
-                }
-            ],
-            "relationships": [
-                {
-                    "conflict_id": "REL-MLR-28-30",
-                    "topic": payload.topic or "Timing of Customer Due Diligence Verification",
-                    "source_1": "MLR 2017 Regulation 28",
-                    "source_2": "MLR 2017 Regulation 30",
-                    "relationship": "Complementary Overlap",
-                    "conflict_type": "OVERLAP",
-                    "conflict_status": "RESOLVED_EXCEPTION",
-                    "requirement_comparison": "Regulation 28 establishes the baseline rule for CDD timing; Regulation 30 codifies statutory exceptions permitting deferred verification subject to documented risk assessment and safeguards.",
-                    "rag_use": "COMPLEMENTARY",
-                    "review_flag": False,
-                }
-            ],
-            "supporting_evidence": [
-                {
-                    "advisor_id": adv_1_dict.get("advice_id", "ADV-101"),
-                    "chunk_ids": ["CHK-MLR-2017-R28"],
-                    "evidence_status": "SUPPORTED",
-                    "notes": "Supported by general timing requirements under Regulation 28.",
-                },
-                {
-                    "advisor_id": adv_2_dict.get("advice_id", "ADV-102"),
-                    "chunk_ids": ["CHK-MLR-2017-R30"],
-                    "evidence_status": "SUPPORTED",
-                    "notes": "Supported by exception criteria under Regulation 30(2).",
-                },
-            ],
-            "citations": [
-                {
-                    "citation_id": "CIT-UK-MLR-2017-R28",
-                    "formatted_citation": "Money Laundering Regulations 2017 (SI 2017/692), Regulation 28",
-                    "regulation": "Money Laundering Regulations 2017",
-                    "regulator": "HM Treasury / FCA",
-                    "jurisdiction": "United Kingdom",
-                    "section_article": "Regulation 28",
-                    "title": "Customer due diligence measures",
-                    "official_source": "https://www.legislation.gov.uk/uksi/2017/692/regulation/28/made",
-                    "version_date": "Amended 2026",
-                    "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                    "is_approved_for_rag": False,
-                },
-                {
-                    "citation_id": "CIT-UK-MLR-2017-R30",
-                    "formatted_citation": "Money Laundering Regulations 2017 (SI 2017/692), Regulation 30",
-                    "regulation": "Money Laundering Regulations 2017",
-                    "regulator": "HM Treasury / FCA",
-                    "jurisdiction": "United Kingdom",
-                    "section_article": "Regulation 30",
-                    "title": "Timing of verification",
-                    "official_source": "https://www.legislation.gov.uk/uksi/2017/692/regulation/30/made",
-                    "version_date": "Amended 2026",
-                    "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                    "is_approved_for_rag": False,
-                },
-            ],
-            "provenance": [
-                {
-                    "record_id": "REC-002",
-                    "chunk_id": "CHK-MLR-2017-R28",
-                    "source_id": "SRC-UK-MLR-2017",
-                    "regulation": "Money Laundering Regulations 2017",
-                    "regulator": "HM Treasury",
-                    "jurisdiction": "United Kingdom",
-                    "section_article": "Regulation 28",
-                    "title": "Customer due diligence measures",
-                    "similarity_score": 0.88,
-                    "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                    "is_approved_for_rag": False,
-                },
-            ],
-            "evidence_gaps": [],
-            "human_review_required": True,
-            "decision": None,
-            "is_fallback": True,
-            "source_mode": "OFFLINE_FALLBACK",
-            "service_status": "RAG_MICROSERVICE_UNAVAILABLE",
-            "disclaimer": (
-                "Offline schema fallback (AI/RAG microservice on port 8001 is unreachable). "
-                "Requires live service restoration and compliance officer verification."
-            ),
-            "traceability": {
-                "comparison_id": payload.comparison_id or f"CMP-{uuid.uuid4().hex[:6].upper()}",
-                "project_id": effective_pid or "PRJ-ABC-001",
-                "advisor_ids": [adv_1_dict.get("advice_id", "ADV-101"), adv_2_dict.get("advice_id", "ADV-102")],
-                "jurisdiction": "United Kingdom",
-                "regulatory_area": "AML / CTF & MLR 2017",
-                "source_mode": "OFFLINE_FALLBACK",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-        }
+    authz_ctx, raw_comp = _execute_guarded_compare(
+        db=db,
+        current_user=current_user,
+        raw_project_id=target_pid,
+        advisor_1=adv_1_dict,
+        advisor_2=adv_2_dict,
+        comparison_id=payload.comparison_id,
+        context=ctx or None,
+    )
+    effective_pid = authz_ctx.project.project_code if authz_ctx.project else None
 
     raw_comp.setdefault("is_fallback", False)
     raw_comp.setdefault("source_mode", "LIVE_RAG")
     raw_comp.setdefault("service_status", "CONNECTED")
-
-    # Handover requirements:
-    # 1. human_review_required: True
     raw_comp["human_review_required"] = True
-    # 2. decision: None (no automated winner picked)
     raw_comp["decision"] = None
-
-    # Baseline statutory citations when comparing MLR 2017 CDD timing
-    if not raw_comp.get("citations"):
-        raw_comp["citations"] = [
-            {
-                "citation_id": "CIT-UK-MLR-2017-R28",
-                "formatted_citation": "Money Laundering Regulations 2017 (SI 2017/692), Regulation 28",
-                "regulation": "Money Laundering Regulations 2017",
-                "regulator": "HM Treasury / FCA",
-                "jurisdiction": "United Kingdom",
-                "section_article": "Regulation 28",
-                "title": "Customer due diligence measures",
-                "official_source": "https://www.legislation.gov.uk/uksi/2017/692/regulation/28/made",
-                "version_date": "Amended 2026",
-                "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                "is_approved_for_rag": False,
-            },
-            {
-                "citation_id": "CIT-UK-MLR-2017-R30",
-                "formatted_citation": "Money Laundering Regulations 2017 (SI 2017/692), Regulation 30",
-                "regulation": "Money Laundering Regulations 2017",
-                "regulator": "HM Treasury / FCA",
-                "jurisdiction": "United Kingdom",
-                "section_article": "Regulation 30",
-                "title": "Timing of verification",
-                "official_source": "https://www.legislation.gov.uk/uksi/2017/692/regulation/30/made",
-                "version_date": "Amended 2026",
-                "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                "is_approved_for_rag": False,
-            },
-        ]
-    if not raw_comp.get("provenance"):
-        raw_comp["provenance"] = [
-            {
-                "record_id": "REC-002",
-                "chunk_id": "CHK-MLR-2017-R28",
-                "source_id": "SRC-UK-MLR-2017",
-                "regulation": "Money Laundering Regulations 2017",
-                "regulator": "HM Treasury",
-                "jurisdiction": "United Kingdom",
-                "section_article": "Regulation 28",
-                "title": "Customer due diligence measures",
-                "similarity_score": 0.88,
-                "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                "is_approved_for_rag": False,
-            },
-            {
-                "record_id": "REC-006",
-                "chunk_id": "CHK-MLR-2017-R30",
-                "source_id": "SRC-UK-MLR-2017",
-                "regulation": "Money Laundering Regulations 2017",
-                "regulator": "HM Treasury",
-                "jurisdiction": "United Kingdom",
-                "section_article": "Regulation 30",
-                "title": "Timing of verification",
-                "similarity_score": 0.91,
-                "validation_status": "Approved for RAG Integration - Pending SME Validation",
-                "is_approved_for_rag": False,
-            },
-        ]
-
-    # Baseline statutory relationship between Regulation 28 and Regulation 30
-    if not raw_comp.get("relationships"):
-        raw_comp["relationships"] = [
-            {
-                "conflict_id": "REL-MLR-28-30",
-                "topic": payload.topic or "Timing of Customer Due Diligence Verification",
-                "source_1": "MLR 2017 Regulation 28",
-                "source_2": "MLR 2017 Regulation 30",
-                "relationship": "Complementary Overlap",
-                "conflict_type": "OVERLAP",
-                "conflict_status": "RESOLVED_EXCEPTION",
-                "requirement_comparison": "Regulation 28 establishes the baseline rule for CDD timing; Regulation 30 codifies statutory exceptions permitting deferred verification subject to documented risk assessment and safeguards.",
-                "rag_use": "COMPLEMENTARY",
-                "review_flag": False,
-                "is_approved_for_rag": False,
-            }
-        ]
 
     # 3. Approval flags on citations & provenance
     for c in raw_comp.get("citations", []):
@@ -975,9 +705,6 @@ def update_project_human_review(
     if payload.resolution_notes:
         review.description = f"{review.description} [Resolution: {payload.resolution_notes}]"
     review.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(review)
-
     log_audit_event(
         db=db,
         project_id=membership.project_id,
@@ -989,6 +716,8 @@ def update_project_human_review(
         old_values={"review_status": old_status},
         new_values={"review_status": target_status, "resolution_notes": payload.resolution_notes}
     )
+    db.commit()
+    db.refresh(review)
 
     return {
         "conflict_gap_id": review.conflict_gap_id,

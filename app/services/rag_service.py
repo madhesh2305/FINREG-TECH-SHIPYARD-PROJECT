@@ -1,5 +1,9 @@
 """Client adapter and response mapper for the ABC Shield AI/RAG microservice."""
 
+import base64
+import gzip
+import json
+import time
 import uuid
 import logging
 from datetime import datetime, timezone
@@ -8,9 +12,25 @@ from typing import Any, Dict, List, Optional, Union
 import httpx
 
 from app.core.config import settings
-from app.core.exceptions import ServiceUnavailableError, ValidationError
+from app.core.exceptions import ConflictError, ServiceUnavailableError, ValidationError
+from app.security.rag_gateway_guard import (
+    CORPUS_PUBLIC_AND_PROJECT_TENANT,
+    CORPUS_PUBLIC_CANONICAL_ONLY,
+    CORPUS_PROJECT_TENANT_ONLY,
+    GatewayAuthzContext,
+    compute_grant_sha256,
+    sign_internal_request,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class StaleAuthorizationError(ConflictError):
+    """Raised when :8001 rejects an authz_epoch superseded by a concurrent revocation/delete."""
+
+
+class DetachedGrantCacheMissError(ConflictError):
+    """Raised when :8001 requires the detached allowlist snapshot to be re-pushed."""
 
 
 class RAGServiceClient:
@@ -23,6 +43,291 @@ class RAGServiceClient:
     ):
         self.base_url = (base_url or settings.RAG_SERVICE_URL).rstrip("/")
         self.timeout = timeout or settings.RAG_SERVICE_TIMEOUT_SECONDS
+
+    def _build_signed_post_bytes(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        *,
+        verified_user_id: Union[int, str],
+        verified_project_id: Optional[Union[int, str]],
+        corpus_scope: str,
+        authz_epoch: int,
+        authz_mode: str,
+        authz_count: int,
+        authz_grant_id: str,
+        authz_grant_sha256: str,
+    ) -> tuple[bytes, Dict[str, str]]:
+        body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(body_bytes) > settings.RAG_MAX_REQUEST_BODY_BYTES:
+            raise ValidationError(
+                f"Request payload ({len(body_bytes)} bytes) exceeds maximum limit {settings.RAG_MAX_REQUEST_BODY_BYTES} bytes."
+            )
+        headers = sign_internal_request(
+            method="POST",
+            path=path,
+            query_string="",
+            body_bytes=body_bytes,
+            verified_user_id=verified_user_id,
+            verified_project_id=verified_project_id,
+            corpus_scope=corpus_scope,
+            project_authz_epoch=authz_epoch,
+            authz_mode=authz_mode,
+            authz_count=authz_count,
+            authz_grant_id=authz_grant_id,
+            authz_grant_sha256=authz_grant_sha256,
+        )
+        headers["Content-Type"] = "application/json"
+        return body_bytes, headers
+
+    def _signed_post(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        *,
+        verified_user_id: Union[int, str],
+        verified_project_id: Optional[Union[int, str]],
+        corpus_scope: str,
+        authz_epoch: int = 0,
+        authz_mode: str = "SCOPED_EMPTY",
+        authz_count: int = 0,
+        authz_grant_id: str = "",
+        authz_grant_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        grant_sha = authz_grant_sha256 or compute_grant_sha256(())
+        body_bytes, headers = self._build_signed_post_bytes(
+            path=path,
+            payload=payload,
+            verified_user_id=verified_user_id,
+            verified_project_id=verified_project_id,
+            corpus_scope=corpus_scope,
+            authz_epoch=authz_epoch,
+            authz_mode=authz_mode,
+            authz_count=authz_count,
+            authz_grant_id=authz_grant_id,
+            authz_grant_sha256=grant_sha,
+        )
+        url = f"{self.base_url}{path}"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(url, content=body_bytes, headers=headers)
+        except httpx.ConnectError as e:
+            logger.error("RAG microservice unreachable on %s: %s", url, e)
+            raise ServiceUnavailableError(
+                "The regulatory AI intelligence service is currently unreachable on port 8001. "
+                "Please verify that the ABC Shield service is started."
+            ) from e
+        except httpx.TimeoutException as e:
+            logger.error("RAG microservice timed out on %s: %s", url, e)
+            raise ServiceUnavailableError(
+                f"The regulatory AI intelligence service timed out after {self.timeout}s."
+            ) from e
+
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 409:
+            detail = resp.text
+            if "AUTHZ_GRANT_CACHE_MISS" in detail:
+                raise DetachedGrantCacheMissError(detail)
+            if "STALE_AUTHORIZATION_EPOCH" in detail or "AUTHZ_GRANT_EXPIRED" in detail:
+                raise StaleAuthorizationError(detail)
+            raise ConflictError(f"RAG service conflict: {detail}")
+        if resp.status_code in (413, 422):
+            raise ValidationError(f"RAG service validation failed: {resp.text}")
+        if resp.status_code in (401, 403):
+            raise ServiceUnavailableError(f"Internal RAG service authentication failed (HTTP {resp.status_code}).")
+        raise ServiceUnavailableError(
+            f"RAG service returned unexpected status HTTP {resp.status_code}: {resp.text}"
+        )
+
+    def push_authz_snapshot(self, authz_ctx: GatewayAuthzContext) -> Dict[str, Any]:
+        """Push compressed signed allowlist snapshot for large projects (> 2,000 docs)."""
+        assert authz_ctx.verified_project_id is not None
+        raw_json = json.dumps(list(authz_ctx.authorized_doc_ids), separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw_json)
+        snapshot_payload = {
+            "grant_id": authz_ctx.grant_id,
+            "project_id": authz_ctx.verified_project_id,
+            "actor_user_id": str(authz_ctx.actor_user_id),
+            "authz_epoch": authz_ctx.authz_epoch,
+            "doc_count": len(authz_ctx.authorized_doc_ids),
+            "grant_sha256": authz_ctx.grant_sha256,
+            "gzip_doc_ids_b64": base64.b64encode(gz_bytes).decode("ascii"),
+            "ttl_seconds": 120,
+        }
+        return self._signed_post(
+            "/internal/v1/tenant/authz-snapshots",
+            snapshot_payload,
+            verified_user_id=authz_ctx.actor_user_id,
+            verified_project_id=authz_ctx.verified_project_id,
+            corpus_scope=authz_ctx.corpus_scope,
+            authz_epoch=authz_ctx.authz_epoch,
+            authz_mode="SCOPED_EMPTY",
+            authz_count=0,
+        )
+
+    def _attach_authz_grant_to_payload(
+        self,
+        payload: Dict[str, Any],
+        authz_ctx: Optional[GatewayAuthzContext],
+        fallback_project_id: Optional[Union[int, str]],
+        tenant_only: bool,
+    ) -> tuple[Union[int, str], Optional[str], str, int, str, int, str, str]:
+        if authz_ctx is not None:
+            if authz_ctx.grant_mode == "INLINE_GRANT":
+                payload["_internal_authz_grant"] = {
+                    "grant_id": authz_ctx.grant_id,
+                    "project_id": authz_ctx.verified_project_id,
+                    "actor_user_id": str(authz_ctx.actor_user_id),
+                    "epoch": authz_ctx.authz_epoch,
+                    "expires_at": time.time() + settings.RAG_GRANT_TTL_SECONDS,
+                    "doc_ids": list(authz_ctx.authorized_doc_ids),
+                }
+            elif authz_ctx.grant_mode == "DETACHED_GRANT":
+                self.push_authz_snapshot(authz_ctx)
+            return (
+                authz_ctx.actor_user_id,
+                authz_ctx.verified_project_id,
+                authz_ctx.corpus_scope,
+                authz_ctx.authz_epoch,
+                authz_ctx.grant_mode,
+                len(authz_ctx.authorized_doc_ids),
+                authz_ctx.grant_id,
+                authz_ctx.grant_sha256,
+            )
+
+        pid_str = str(fallback_project_id) if fallback_project_id is not None else None
+        if pid_str is None:
+            return (
+                "service:system",
+                None,
+                CORPUS_PUBLIC_CANONICAL_ONLY,
+                0,
+                "NONE",
+                0,
+                "",
+                compute_grant_sha256(()),
+            )
+        scope = CORPUS_PROJECT_TENANT_ONLY if tenant_only else CORPUS_PUBLIC_AND_PROJECT_TENANT
+        return (
+            "service:system",
+            pid_str,
+            scope,
+            0,
+            "SCOPED_EMPTY",
+            0,
+            "",
+            compute_grant_sha256(()),
+        )
+
+    def stage_tenant_document(
+        self,
+        *,
+        project_id: Union[int, str],
+        document_id: Union[int, str],
+        document_owner_id: Union[int, str],
+        actor_user_id: Union[int, str],
+        visibility: str,
+        fence_epoch: int,
+        document_sha256: str,
+        filename: str,
+        chunks: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        pid = str(project_id)
+        return self._signed_post(
+            "/internal/v1/tenant/documents/stage",
+            {
+                "project_id": pid,
+                "document_id": str(document_id),
+                "document_owner_id": str(document_owner_id),
+                "actor_user_id": str(actor_user_id),
+                "visibility": visibility,
+                "fence_epoch": fence_epoch,
+                "document_sha256": document_sha256,
+                "filename": filename,
+                "chunks": chunks,
+            },
+            verified_user_id=actor_user_id,
+            verified_project_id=pid,
+            corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
+            authz_epoch=fence_epoch,
+            authz_mode="SCOPED_EMPTY",
+        )
+
+    def activate_tenant_document(
+        self,
+        *,
+        project_id: Union[int, str],
+        document_id: Union[int, str],
+        actor_user_id: Union[int, str],
+        fence_epoch: int,
+    ) -> Dict[str, Any]:
+        pid = str(project_id)
+        return self._signed_post(
+            "/internal/v1/tenant/documents/activate",
+            {"project_id": pid, "document_id": str(document_id), "fence_epoch": fence_epoch},
+            verified_user_id=actor_user_id,
+            verified_project_id=pid,
+            corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
+            authz_epoch=fence_epoch,
+            authz_mode="SCOPED_EMPTY",
+        )
+
+    def deactivate_tenant_document(
+        self,
+        *,
+        project_id: Union[int, str],
+        document_id: Union[int, str],
+        actor_user_id: Union[int, str],
+        fence_epoch: int,
+    ) -> Dict[str, Any]:
+        pid = str(project_id)
+        return self._signed_post(
+            "/internal/v1/tenant/documents/deactivate",
+            {"project_id": pid, "document_id": str(document_id), "fence_epoch": fence_epoch},
+            verified_user_id=actor_user_id,
+            verified_project_id=pid,
+            corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
+            authz_epoch=fence_epoch,
+            authz_mode="SCOPED_EMPTY",
+        )
+
+    def revoke_tenant_document(
+        self,
+        *,
+        project_id: Union[int, str],
+        document_id: Union[int, str],
+        actor_user_id: Union[int, str],
+        fence_epoch: int,
+    ) -> Dict[str, Any]:
+        pid = str(project_id)
+        return self._signed_post(
+            "/internal/v1/tenant/documents/revoke",
+            {"project_id": pid, "document_id": str(document_id), "fence_epoch": fence_epoch},
+            verified_user_id=actor_user_id,
+            verified_project_id=pid,
+            corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
+            authz_epoch=fence_epoch,
+            authz_mode="SCOPED_EMPTY",
+        )
+
+    def purge_tenant_project(
+        self,
+        *,
+        project_id: Union[int, str],
+        actor_user_id: Union[int, str],
+        fence_epoch: int,
+    ) -> Dict[str, Any]:
+        pid = str(project_id)
+        return self._signed_post(
+            "/internal/v1/tenant/projects/purge",
+            {"project_id": pid, "fence_epoch": fence_epoch},
+            verified_user_id=actor_user_id,
+            verified_project_id=pid,
+            corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
+            authz_epoch=fence_epoch,
+            authz_mode="SCOPED_EMPTY",
+        )
 
     def check_health(self) -> Dict[str, Any]:
         """Query the remote RAG microservice health endpoint."""
@@ -71,18 +376,21 @@ class RAGServiceClient:
         advisor_advice_ids: Optional[List[Union[int, str]]] = None,
         context: Optional[Dict[str, Any]] = None,
         scope_tenant_documents: bool = False,
+        authz_ctx: Optional[GatewayAuthzContext] = None,
     ) -> Dict[str, Any]:
-        """Forward a regulatory query to the ABC Shield RAG microservice."""
+        """Forward a signed regulatory query to the ABC Shield RAG microservice."""
         clean_query = query.strip()
         if not clean_query:
             raise ValidationError("Query cannot be empty or whitespace-only.")
 
         payload: Dict[str, Any] = {"query": clean_query}
-        if scope_tenant_documents:
-            payload["project_id"] = str(project_id) if project_id is not None else None
+        effective_pid = authz_ctx.verified_project_id if authz_ctx is not None else (
+            str(project_id) if project_id is not None else None
+        )
+        if effective_pid is not None:
+            payload["project_id"] = effective_pid
         ctx = dict(context) if context else {}
-        if project_id is not None:
-            ctx["project_id"] = str(project_id)
+        ctx.pop("project_id", None)
         if ctx:
             payload["context"] = ctx
         if requirement_ids:
@@ -90,29 +398,38 @@ class RAGServiceClient:
         if advisor_advice_ids:
             payload["advisor_advice_ids"] = [str(x) for x in advisor_advice_ids]
 
-        url = f"{self.base_url}/api/v1/query"
+        user_id, v_pid, scope, epoch, mode, count, gid, gsha = self._attach_authz_grant_to_payload(
+            payload, authz_ctx, project_id, scope_tenant_documents
+        )
         try:
-            with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(url, json=payload)
-                if resp.status_code == 200:
-                    return resp.json()
-                elif resp.status_code == 422:
-                    raise ValidationError(f"RAG service validation failed: {resp.text}")
-                else:
-                    raise ServiceUnavailableError(
-                        f"RAG service returned unexpected status HTTP {resp.status_code}: {resp.text}"
-                    )
-        except httpx.ConnectError as e:
-            logger.error("RAG microservice unreachable on %s: %s", url, e)
-            raise ServiceUnavailableError(
-                "The regulatory AI intelligence service is currently unreachable on port 8001. "
-                "Please verify that the ABC Shield service is started."
-            ) from e
-        except httpx.TimeoutException as e:
-            logger.error("RAG microservice timed out on %s: %s", url, e)
-            raise ServiceUnavailableError(
-                f"The regulatory AI intelligence service timed out after {self.timeout}s."
-            ) from e
+            return self._signed_post(
+                "/api/v1/query",
+                payload,
+                verified_user_id=user_id,
+                verified_project_id=v_pid,
+                corpus_scope=scope,
+                authz_epoch=epoch,
+                authz_mode=mode,
+                authz_count=count,
+                authz_grant_id=gid,
+                authz_grant_sha256=gsha,
+            )
+        except DetachedGrantCacheMissError:
+            if authz_ctx is not None and authz_ctx.grant_mode == "DETACHED_GRANT":
+                self.push_authz_snapshot(authz_ctx)
+                return self._signed_post(
+                    "/api/v1/query",
+                    payload,
+                    verified_user_id=user_id,
+                    verified_project_id=v_pid,
+                    corpus_scope=scope,
+                    authz_epoch=epoch,
+                    authz_mode=mode,
+                    authz_count=count,
+                    authz_grant_id=gid,
+                    authz_grant_sha256=gsha,
+                )
+            raise
 
     def _sanitize_advisor_payload(self, adv: Dict[str, Any], default_id: str = "ADV-001") -> Dict[str, Any]:
         """Strip extra non-schema fields to comply with strict Pydantic models in the RAG microservice."""
@@ -134,43 +451,60 @@ class RAGServiceClient:
         project_id: Optional[Union[int, str]] = None,
         requirement_ids: Optional[List[str]] = None,
         context: Optional[Dict[str, Any]] = None,
+        authz_ctx: Optional[GatewayAuthzContext] = None,
     ) -> Dict[str, Any]:
-        """Forward an advisor advice comparison request to the ABC Shield RAG microservice."""
+        """Forward a signed advisor advice comparison request to the ABC Shield RAG microservice."""
         payload: Dict[str, Any] = {
             "advisor_1": self._sanitize_advisor_payload(advisor_1, "ADV-101"),
             "advisor_2": self._sanitize_advisor_payload(advisor_2, "ADV-102"),
         }
         if comparison_id:
             payload["comparison_id"] = comparison_id
-        if project_id is not None:
-            payload["project_id"] = str(project_id)
+        effective_pid = authz_ctx.verified_project_id if authz_ctx is not None else (
+            str(project_id) if project_id is not None else None
+        )
+        if effective_pid is not None:
+            payload["project_id"] = effective_pid
         if requirement_ids:
             payload["requirement_ids"] = requirement_ids
         if context:
-            payload["context"] = context
+            ctx = dict(context)
+            ctx.pop("project_id", None)
+            if ctx:
+                payload["context"] = ctx
 
-        url = f"{self.base_url}/api/v1/compare"
+        user_id, v_pid, scope, epoch, mode, count, gid, gsha = self._attach_authz_grant_to_payload(
+            payload, authz_ctx, project_id, False
+        )
         try:
-            with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(url, json=payload)
-                if resp.status_code == 200:
-                    return resp.json()
-                elif resp.status_code == 422:
-                    raise ValidationError(f"RAG advice comparison validation failed: {resp.text}")
-                else:
-                    raise ServiceUnavailableError(
-                        f"RAG service returned unexpected status HTTP {resp.status_code}: {resp.text}"
-                    )
-        except httpx.ConnectError as e:
-            logger.error("RAG microservice unreachable for comparison on %s: %s", url, e)
-            raise ServiceUnavailableError(
-                "The regulatory AI intelligence service is currently unreachable on port 8001."
-            ) from e
-        except httpx.TimeoutException as e:
-            logger.error("RAG microservice timed out during comparison on %s: %s", url, e)
-            raise ServiceUnavailableError(
-                f"The regulatory AI comparison service timed out after {self.timeout}s."
-            ) from e
+            return self._signed_post(
+                "/api/v1/compare",
+                payload,
+                verified_user_id=user_id,
+                verified_project_id=v_pid,
+                corpus_scope=scope,
+                authz_epoch=epoch,
+                authz_mode=mode,
+                authz_count=count,
+                authz_grant_id=gid,
+                authz_grant_sha256=gsha,
+            )
+        except DetachedGrantCacheMissError:
+            if authz_ctx is not None and authz_ctx.grant_mode == "DETACHED_GRANT":
+                self.push_authz_snapshot(authz_ctx)
+                return self._signed_post(
+                    "/api/v1/compare",
+                    payload,
+                    verified_user_id=user_id,
+                    verified_project_id=v_pid,
+                    corpus_scope=scope,
+                    authz_epoch=epoch,
+                    authz_mode=mode,
+                    authz_count=count,
+                    authz_grant_id=gid,
+                    authz_grant_sha256=gsha,
+                )
+            raise
 
 
 def format_rag_response_for_frontend(

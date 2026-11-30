@@ -181,36 +181,76 @@ def delete_attachment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    pid = membership.project_id
-    attachment = db.query(ProjectAttachment).filter(
-        ProjectAttachment.attachment_id == attachmentId,
-        ProjectAttachment.project_id == pid
-    ).first()
-
-    if not attachment:
-        raise NotFoundError("Attachment not found in this project")
-
-    # Remove file from disk if it exists
-    if attachment.storage_path and os.path.exists(attachment.storage_path):
-        try:
-            os.remove(attachment.storage_path)
-        except Exception:
-            pass
-
-    filename = attachment.original_filename
-    db.delete(attachment)
-
-    log_audit_event(
-        db=db,
-        project_id=pid,
-        actor_user_id=current_user.user_id,
-        event_type="PROJECT_ATTACHMENT_REMOVED",
-        entity_type="ATTACHMENT",
-        entity_id=attachmentId,
-        event_description=f"Attachment '{filename}' removed from Project {pid} by {current_user.full_name}",
-        old_values={"filename": filename, "attachment_id": attachmentId}
+    from app.security.rag_gateway_guard import (
+        record_recovery_pending,
+        record_revocation_tombstone_attachment,
     )
+    from app.security.rag_lock_manager import project_coordination_lock
+    from app.services.rag_service import RAGServiceClient
 
-    db.commit()
+    pid = membership.project_id
+    with project_coordination_lock(db, pid):
+        attachment = db.query(ProjectAttachment).filter(
+            ProjectAttachment.attachment_id == attachmentId,
+            ProjectAttachment.project_id == pid
+        ).first()
+
+        if not attachment:
+            raise NotFoundError("Attachment not found in this project")
+
+        filename = attachment.original_filename
+        # Phase 1: Commit durable revocation tombstone before calling :8001
+        fence_epoch = record_revocation_tombstone_attachment(
+            db=db,
+            project_id=pid,
+            attachment_id=attachmentId,
+            actor_user_id=current_user.user_id,
+            filename=filename,
+        )
+        db.commit()
+
+        # Phase 2: Synchronous :8001 vector revocation/deletion with durable recovery tracking on outage
+        rag_client = RAGServiceClient()
+        try:
+            rag_client.revoke_tenant_document(
+                project_id=pid,
+                document_id=str(attachmentId),
+                actor_user_id=current_user.user_id,
+                fence_epoch=fence_epoch,
+            )
+        except Exception as exc:
+            record_recovery_pending(
+                db,
+                project_id_for_audit=pid,
+                entity_type="ATTACHMENT",
+                entity_id=attachmentId,
+                actor_user_id=current_user.user_id,
+                action="DELETE_DOC_VECTORS",
+                project_id_ref=pid,
+                fence_epoch=fence_epoch,
+                error_reason=str(exc),
+            )
+
+        # Phase 3: Remove stored PDF file & database record cleanly
+        storage_path = attachment.storage_path
+        db.delete(attachment)
+        log_audit_event(
+            db=db,
+            project_id=pid,
+            actor_user_id=current_user.user_id,
+            event_type="PROJECT_ATTACHMENT_REMOVED",
+            entity_type="ATTACHMENT",
+            entity_id=attachmentId,
+            event_description=f"Attachment '{filename}' removed from Project {pid} by {current_user.full_name}",
+            old_values={"filename": filename, "attachment_id": attachmentId}
+        )
+        db.commit()
+
+        if storage_path and os.path.exists(storage_path):
+            try:
+                os.remove(storage_path)
+            except Exception:
+                pass
+
     return None
 

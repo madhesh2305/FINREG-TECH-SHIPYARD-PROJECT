@@ -56,10 +56,16 @@ def _map_advice_to_response(advice: Advice, db: Session) -> AdviceResponse:
 
 def submit_advice(db: Session, project_id: int, request: AdviceCreate, actor: User) -> AdviceResponse:
     """Submit formal advisory review for a project."""
+    from app.models.project import Project
+
+    project = db.query(Project).filter(Project.project_id == project_id).first()
+    if project and project.status in ("DISABLED", "ARCHIVED"):
+        raise ForbiddenError(f"Project '{project.project_code}' is disabled/archived and cannot accept new advice.")
+
     # Find or verify advisor profile
     profile = db.query(AdvisorProfile).filter(AdvisorProfile.user_id == actor.user_id).first()
     if not profile:
-        if actor.role and actor.role.role_name == "ADVISOR":
+        if actor.role and (actor.role.role_name or "").strip().upper() == "ADVISOR":
             profile = AdvisorProfile(
                 user_id=actor.user_id,
                 organization_name="Independent Advisory",
@@ -177,14 +183,25 @@ def update_advice(db: Session, project_id: int, advice_id: int, request: AdviceU
 
     advice.updated_at = datetime.now(timezone.utc)
 
+    audit_event_type = (
+        "ADVICE_ACCEPTED"
+        if advice.advice_status == "REVIEWED" and old_status != "REVIEWED"
+        else "ADVICE_UPDATED"
+    )
+    audit_desc = (
+        f"Advice '{advice.title}' accepted by {actor.full_name}"
+        if audit_event_type == "ADVICE_ACCEPTED"
+        else f"Advice '{advice.title}' updated by {actor.full_name}"
+    )
+
     log_audit_event(
         db=db,
         project_id=project_id,
         actor_user_id=actor.user_id,
-        event_type="ADVICE_UPDATED",
+        event_type=audit_event_type,
         entity_type="ADVICE",
         entity_id=advice.advice_id,
-        event_description=f"Advice '{advice.title}' updated by {actor.full_name}",
+        event_description=audit_desc,
         old_values={"status": old_status},
         new_values={"status": advice.advice_status},
     )

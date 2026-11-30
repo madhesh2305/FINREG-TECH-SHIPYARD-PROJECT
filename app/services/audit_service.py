@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, Optional
 from datetime import datetime, timezone
 from sqlalchemy import or_
@@ -5,34 +6,57 @@ from sqlalchemy.orm import Session
 from app.models.audit import AuditEvent
 from app.schemas.audit import AuditEventResponse
 
-SENSITIVE_KEYS = {"password", "password_hash", "token", "secret", "credentials", "access_token"}
+SENSITIVE_KEYS = {
+    "password", "password_hash", "token", "secret", "credentials", "access_token",
+    "api_key", "authorization", "signature", "private_key", "internal_secret",
+}
+_TOKEN_VALUE_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
+)
+
+
+def _redact_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return sanitize_payload(val)
+    if isinstance(val, list):
+        return [_redact_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [_redact_value(item) for item in val]
+    if isinstance(val, str):
+        masked = val
+        for pat in _TOKEN_VALUE_PATTERNS:
+            masked = pat.sub("[REDACTED_SECRET]", masked)
+        return masked
+    return val
+
 
 def sanitize_payload(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Sanitize audit payload to remove passwords, tokens, and secrets."""
+    """Recursively sanitize audit payloads to remove passwords, JWTs, API keys, and secrets."""
     if not payload:
         return {}
-    sanitized = {}
+    sanitized: Dict[str, Any] = {}
     for k, v in payload.items():
-        if any(sens in k.lower() for sens in SENSITIVE_KEYS):
+        if any(sens in str(k).lower() for sens in SENSITIVE_KEYS):
             sanitized[k] = "[REDACTED]"
-        elif isinstance(v, dict):
-            sanitized[k] = sanitize_payload(v)
         else:
-            sanitized[k] = v
+            sanitized[k] = _redact_value(v)
     return sanitized
 
 def log_audit_event(
     db: Session,
-    project_id: int,
-    actor_user_id: int,
+    project_id: Optional[int],
+    actor_user_id: Optional[int],
     event_type: str,
     entity_type: str,
-    entity_id: int,
+    entity_id: Optional[int],
     event_description: str,
     old_values: Optional[Dict[str, Any]] = None,
     new_values: Optional[Dict[str, Any]] = None,
 ) -> AuditEvent:
     """Log an immutable material audit event to audit.audit_events."""
+    redacted_desc = _redact_value(event_description) if event_description else event_description
     event = AuditEvent(
         project_id=project_id,
         actor_user_id=actor_user_id,
@@ -41,7 +65,7 @@ def log_audit_event(
         entity_id=entity_id,
         old_values=sanitize_payload(old_values),
         new_values=sanitize_payload(new_values),
-        event_description=event_description,
+        event_description=redacted_desc,
         created_at=datetime.now(timezone.utc),
     )
     db.add(event)
@@ -58,7 +82,7 @@ def list_project_audit_events(
     query = db.query(AuditEvent).filter(AuditEvent.project_id == project_id)
     if event_type:
         query = query.filter(AuditEvent.event_type == event_type)
-    return query.order_by(AuditEvent.created_at.desc()).limit(limit).all()
+    return query.order_by(AuditEvent.created_at.desc(), AuditEvent.audit_event_id.desc()).limit(limit).all()
 
 def list_all_audit_events(
     db: Session,

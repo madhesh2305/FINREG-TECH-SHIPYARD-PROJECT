@@ -21,8 +21,14 @@ class UserResponse(BaseModel):
     email: EmailStr
     is_active: bool
     platform_role: str
+    organization: Optional[str] = None
+    last_login_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class AdminUserDetailResponse(UserResponse):
+    memberships: List[UserMembershipContext] = []
 
 class CurrentUserContext(BaseModel):
     model_config = ConfigDict(from_attributes=True)

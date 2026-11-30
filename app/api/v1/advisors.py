@@ -76,6 +76,29 @@ def get_advisor_me_invitations(
     from app.api.v1.users import get_my_invitations
     return get_my_invitations(current_user=current_user, db=db)
 
+
+@router.post(
+    "/advisors/me/invitations/{invitationId}/accept",
+    response_model=AdvisorInvitationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Accept Inbox Advisor Invitation",
+    description="Resolves project from invitationId, marks invitation ACCEPTED, and activates ProjectMember in PostgreSQL."
+)
+def accept_my_inbox_invitation(
+    invitationId: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    invitation = db.query(AdvisorInvitation).filter(AdvisorInvitation.invitation_id == invitationId).first()
+    if not invitation:
+        raise NotFoundError(f"Invitation with ID {invitationId} not found")
+    return accept_advisor_invitation(
+        db=db,
+        project_id=invitation.project_id,
+        invitation_id=invitationId,
+        actor=current_user,
+    )
+
 @router.get(
     "/advisors/{advisorId}",
     response_model=AdvisorProfileResponse,

@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Set, Union
 import bcrypt
 import jwt
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 
@@ -73,17 +75,23 @@ def revoke_token(token: str, db: Session, user: Optional[Any] = None) -> None:
     exp_ts = payload.get("exp") if payload else None
     expires_at = datetime.fromtimestamp(exp_ts, timezone.utc) if exp_ts else None
 
-    # Check if already persisted
-    existing = db.query(RevokedToken).filter(RevokedToken.token_signature == sig).first()
+    # Idempotent lookup by token signature or jti (AUTH-04)
+    filters = [RevokedToken.token_signature == sig]
+    if jti:
+        filters.append(RevokedToken.jti == jti)
+    existing = db.query(RevokedToken).filter(or_(*filters)).first()
     if not existing:
-        revoked_rec = RevokedToken(
-            jti=jti,
-            token_signature=sig,
-            revoked_at=datetime.now(timezone.utc),
-            expires_at=expires_at
-        )
-        db.add(revoked_rec)
-        db.flush()
+        try:
+            revoked_rec = RevokedToken(
+                jti=jti,
+                token_signature=sig,
+                revoked_at=datetime.now(timezone.utc),
+                expires_at=expires_at
+            )
+            db.add(revoked_rec)
+            db.flush()
+        except IntegrityError:
+            db.rollback()
 
     if user:
         log_audit_event(
@@ -107,8 +115,14 @@ def is_token_revoked(token: str, db: Session) -> bool:
     if sig in _REVOKED_TOKEN_SIGNATURES:
         return True
 
+    payload = decode_access_token(token)
+    jti = payload.get("jti") if payload else None
+    filters = [RevokedToken.token_signature == sig]
+    if jti:
+        filters.append(RevokedToken.jti == jti)
+
     # Query PostgreSQL
-    existing = db.query(RevokedToken).filter(RevokedToken.token_signature == sig).first()
+    existing = db.query(RevokedToken).filter(or_(*filters)).first()
     if existing:
         _REVOKED_TOKEN_SIGNATURES.add(sig)
         return True

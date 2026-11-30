@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _backend_env = os.path.join(_backend_dir, ".env")
 
+_DEV_ONLY_RAG_INTERNAL_SECRET = "finreg-dev-only-internal-hmac-secret-change-in-production-32b"
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "FinRegTech Shipyard - FCC Project Cockpit"
     API_V1_STR: str = "/api/v1"
@@ -30,12 +32,22 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000"
     ]
 
-    # AI/RAG Microservice Integration
+    # AI/RAG Microservice Integration & Internal Service Security
     RAG_SERVICE_URL: str = "http://127.0.0.1:8001"
     RAG_SERVICE_TIMEOUT_SECONDS: float = 35.0
+    RAG_REQUIRE_SERVICE_AUTH: bool = True
+    RAG_INTERNAL_SERVICE_ID: str = "finreg-backend-gateway"
+    RAG_INTERNAL_KEY_ID: str = "k1"
+    RAG_INTERNAL_SERVICE_SECRET: str = _DEV_ONLY_RAG_INTERNAL_SECRET
+    RAG_MAX_INLINE_AUTHZ_DOCS: int = 2000
+    RAG_MAX_PROJECT_AUTHZ_DOCS: int = 20000
+    RAG_MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    RAG_GRANT_TTL_SECONDS: int = 15
 
     # Security & Rate Limiting Configurations (Phase 1 Hardening)
     RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_TRUST_PROXY_HEADERS: bool = False
+    RATE_LIMIT_TRUSTED_PROXIES: List[str] = ["127.0.0.1", "::1", "testclient"]
     RATE_LIMIT_LOGIN_MAX: int = 10
     RATE_LIMIT_LOGIN_WINDOW_SECONDS: int = 60
     RATE_LIMIT_REGISTER_MAX: int = 10
@@ -50,6 +62,19 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore"
     )
+
+    @field_validator("RAG_INTERNAL_SERVICE_SECRET")
+    @classmethod
+    def validate_rag_internal_secret(cls, v: str, info) -> str:
+        secret = (v or "").strip()
+        if len(secret) < 32:
+            raise ValueError("RAG_INTERNAL_SERVICE_SECRET must be at least 32 characters.")
+        env = str(info.data.get("ENVIRONMENT", "development")).strip().lower()
+        if env == "production" and secret == _DEV_ONLY_RAG_INTERNAL_SECRET:
+            raise ValueError(
+                "Production requires explicit RAG_INTERNAL_SERVICE_SECRET (dev default rejected)."
+            )
+        return secret
 
     @field_validator("DATABASE_URL")
     @classmethod

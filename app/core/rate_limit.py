@@ -14,16 +14,24 @@ _last_global_cleanup: float = 0.0
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP address, respecting X-Forwarded-For if present."""
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        # Take the first untrusted proxy hop
-        client_ip = forwarded.split(",")[0].strip()
-        if client_ip:
-            return client_ip
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    """Extract client IP address safely without trusting spoofable proxy headers from untrusted peers."""
+    direct_ip = request.client.host if (request.client and request.client.host) else "127.0.0.1"
+    trusted_proxies = set(getattr(settings, "RATE_LIMIT_TRUSTED_PROXIES", ["127.0.0.1", "::1", "testclient"]))
+    env = str(getattr(settings, "ENVIRONMENT", "development")).strip().lower()
+    trust_proxy = bool(getattr(settings, "RATE_LIMIT_TRUST_PROXY_HEADERS", False))
+    allow_testclient_xff = env != "production" and direct_ip == "testclient"
+
+    if (trust_proxy or allow_testclient_xff) and direct_ip in trusted_proxies:
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            # Traverse right-to-left to pick the closest IP not belonging to a trusted proxy
+            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if hop not in trusted_proxies:
+                    return hop
+            if hops:
+                return hops[0]
+    return direct_ip
 
 
 def reset_rate_limits() -> None:
@@ -59,10 +67,6 @@ class RateLimiter:
 
     async def __call__(self, request: Request) -> None:
         if not settings.RATE_LIMIT_ENABLED:
-            return
-
-        # Bypass hook for internal automated test runs if header provided
-        if request.headers.get("X-Test-Bypass-Rate-Limit") == "finreg-test-secret":
             return
 
         client_ip = get_client_ip(request)
@@ -108,3 +112,10 @@ class RateLimiter:
 
             # Record this valid request
             _request_records[bucket_key].append(now)
+
+
+ai_query_limiter = RateLimiter(
+    key="ai_query",
+    max_requests=lambda: settings.RATE_LIMIT_AI_QUERY_MAX,
+    window_seconds=lambda: settings.RATE_LIMIT_AI_QUERY_WINDOW_SECONDS,
+)

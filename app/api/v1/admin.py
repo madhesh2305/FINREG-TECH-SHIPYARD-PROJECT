@@ -3,14 +3,14 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Union
 from pydantic import BaseModel, EmailStr, Field
 from fastapi import APIRouter, Depends, Query, Request, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from app.db.session import get_db
 from app.models.identity import User, Role, RevokedToken
-from app.models.project import Project
+from app.models.project import Project, ProjectMember
 from app.models.regulatory import RegulatorySource
 from app.models.audit import AuditEvent
 from app.models.advisor import AdvisorInvitation, AdvisorProfile
-from app.schemas.user import UserResponse
+from app.schemas.user import UserResponse, AdminUserDetailResponse, UserMembershipContext
 from app.schemas.audit import AuditEventResponse
 from app.security.authentication import get_current_user
 from app.security.authorization import require_platform_role
@@ -23,7 +23,12 @@ class AdminStatsResponse(BaseModel):
     total_users: int
     active_users: int
     total_projects: int
+    active_projects: int = 0
+    disabled_projects: int = 0
+    draft_projects: int = 0
     regulatory_sources_count: int
+    pending_sources_count: int = 0
+    active_invitations_count: int = 0
     total_audit_events: int
 
 class UserStatusUpdate(BaseModel):
@@ -51,6 +56,45 @@ class ProjectStatusUpdate(BaseModel):
     status: str = Field(..., description="Status: ACTIVE, DISABLED, ARCHIVED")
     reason: Optional[str] = "Administrative action"
 
+def _resolve_admin_target_user(db: Session, user_id_or_email: Union[int, str]) -> User:
+    """Resolve user by integer ID, USR-prefixed ID, or case-insensitive email."""
+    target_id = None
+    if isinstance(user_id_or_email, int) or (isinstance(user_id_or_email, str) and str(user_id_or_email).isdigit()):
+        target_id = int(user_id_or_email)
+    elif isinstance(user_id_or_email, str) and "USR-" in user_id_or_email.upper():
+        digits = "".join(filter(str.isdigit, user_id_or_email))
+        if digits:
+            target_id = int(digits)
+
+    user = None
+    if target_id is not None:
+        user = db.query(User).options(joinedload(User.role)).filter(User.user_id == target_id).first()
+    if not user:
+        user = db.query(User).options(joinedload(User.role)).filter(User.email.ilike(str(user_id_or_email).strip())).first()
+    if not user:
+        raise NotFoundError("User", user_id_or_email)
+    return user
+
+
+def _serialize_admin_user(db: Session, u: User) -> UserResponse:
+    org = None
+    if u.advisor_profile and u.advisor_profile.organization_name:
+        org = u.advisor_profile.organization_name
+    elif u.role and u.role.role_name and u.role.role_name.upper() != "ADVISOR":
+        org = "FinRegTech ShipYard"
+    return UserResponse(
+        user_id=u.user_id,
+        full_name=u.full_name,
+        email=u.email,
+        is_active=u.is_active,
+        platform_role=u.role.role_name if u.role else "USER",
+        organization=org,
+        last_login_at=None,
+        created_at=u.created_at,
+        updated_at=u.updated_at,
+    )
+
+
 @router.get(
     "/stats",
     response_model=AdminStatsResponse,
@@ -64,42 +108,126 @@ def get_admin_stats(
 ):
     total_users = db.query(User).count()
     active_users = db.query(User).filter(User.is_active == True).count()
-    total_projects = db.query(Project).count()
-    sources_count = db.query(RegulatorySource).count()
+    projects = db.query(Project).all()
+    total_projects = len(projects)
+    active_projects = sum(1 for p in projects if (p.status or "").upper() == "ACTIVE")
+    disabled_projects = sum(1 for p in projects if (p.status or "").upper() in ("DISABLED", "ARCHIVED"))
+    draft_projects = sum(1 for p in projects if (p.status or "").upper() == "DRAFT")
+    sources = db.query(RegulatorySource).all()
+    sources_count = len(sources)
+    pending_sources = sum(1 for s in sources if (s.validation_status or "").upper() == "PENDING")
+    active_invs = db.query(AdvisorInvitation).filter(AdvisorInvitation.invitation_status.in_(["PENDING", "ACCEPTED"])).count()
     audit_count = db.query(AuditEvent).count()
 
     return AdminStatsResponse(
         total_users=total_users,
         active_users=active_users,
         total_projects=total_projects,
+        active_projects=active_projects,
+        disabled_projects=disabled_projects,
+        draft_projects=draft_projects,
         regulatory_sources_count=sources_count,
+        pending_sources_count=pending_sources,
+        active_invitations_count=active_invs,
         total_audit_events=audit_count
     )
+
+@router.get(
+    "/projects",
+    status_code=status.HTTP_200_OK,
+    summary="List All Platform Projects for Admin Oversight",
+    description="Returns all projects across the platform with owner, status, progress, and assigned advisors. Restricted to ADMIN."
+)
+def list_admin_projects(
+    current_user: User = Depends(require_platform_role("ADMIN")),
+    db: Session = Depends(get_db)
+):
+    from app.api.v1.projects import _get_project_advisors
+    from app.services.project_service import calculate_project_progress
+
+    projects = db.query(Project).order_by(Project.updated_at.desc(), Project.project_id.desc()).all()
+    results = []
+    for p in projects:
+        results.append({
+            "project_id": p.project_id,
+            "project_name": p.project_name,
+            "project_code": p.project_code,
+            "status": p.status,
+            "created_by": p.created_by,
+            "owner_name": p.creator.full_name if p.creator else "Project Owner",
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+            "jurisdiction": p.profile.jurisdiction if p.profile else "United Kingdom",
+            "regulatory_scope": p.profile.regulatory_scope if p.profile else "AML / CTF",
+            "progress": calculate_project_progress(db=db, project_id=p.project_id),
+            "assigned_advisors": _get_project_advisors(db=db, project_id=p.project_id),
+        })
+    return results
 
 @router.get(
     "/users",
     response_model=List[UserResponse],
     status_code=status.HTTP_200_OK,
     summary="List Platform Users",
-    description="Returns authorized platform user records for user and role management. Restricted to ADMIN."
+    description="Returns authorized platform user records for user and role management with optional filtering. Restricted to ADMIN."
 )
 def list_admin_users(
+    role: Optional[str] = Query(None, description="Optional role filter: ADMIN, BUILDER, ADVISOR"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Optional status filter: ACTIVE or INACTIVE"),
+    search: Optional[str] = Query(None, description="Optional search by name or email"),
     current_user: User = Depends(require_platform_role("ADMIN")),
     db: Session = Depends(get_db)
 ):
-    users = db.query(User).order_by(User.created_at.desc()).all()
-    results = []
-    for u in users:
-        results.append(UserResponse(
-            user_id=u.user_id,
-            full_name=u.full_name,
-            email=u.email,
-            is_active=u.is_active,
-            platform_role=u.role.role_name if u.role else "USER",
-            created_at=u.created_at,
-            updated_at=u.updated_at
-        ))
-    return results
+    query = db.query(User).options(joinedload(User.role), joinedload(User.advisor_profile))
+    if status_filter:
+        st_u = status_filter.strip().upper()
+        if st_u == "ACTIVE":
+            query = query.filter(User.is_active == True)
+        elif st_u in ("INACTIVE", "DISABLED"):
+            query = query.filter(User.is_active == False)
+    if search and search.strip():
+        pat = f"%{search.strip()}%"
+        query = query.filter((User.full_name.ilike(pat)) | (User.email.ilike(pat)))
+    users = query.order_by(User.created_at.desc(), User.user_id.desc()).all()
+    if role and role.strip().upper() not in ("ALL", "ALL ROLES"):
+        rf = role.strip().upper()
+        users = [u for u in users if u.role and rf in u.role.role_name.upper()]
+    return [_serialize_admin_user(db, u) for u in users]
+
+@router.get(
+    "/users/{userId}",
+    response_model=AdminUserDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get Platform User Details",
+    description="Returns complete account profile, role, status, organization, and active project memberships. Restricted to ADMIN."
+)
+def get_admin_user_details(
+    userId: Union[int, str],
+    current_user: User = Depends(require_platform_role("ADMIN")),
+    db: Session = Depends(get_db)
+):
+    user = _resolve_admin_target_user(db, userId)
+    base = _serialize_admin_user(db, user)
+    memberships = (
+        db.query(ProjectMember)
+        .filter(ProjectMember.user_id == user.user_id)
+        .all()
+    )
+    membership_list = [
+        UserMembershipContext(
+            project_id=m.project_id,
+            project_name=m.project.project_name if m.project else f"Project #{m.project_id}",
+            project_code=m.project.project_code if m.project else "",
+            service_role=m.service_role,
+            service_scope=m.service_scope,
+            member_status=m.member_status,
+        )
+        for m in memberships
+    ]
+    return AdminUserDetailResponse(
+        **base.model_dump(),
+        memberships=membership_list,
+    )
 
 @router.post(
     "/users",
@@ -191,22 +319,7 @@ def update_user_status(
     current_user: User = Depends(require_platform_role("ADMIN")),
     db: Session = Depends(get_db)
 ):
-    target_id = None
-    if isinstance(userId, int) or (isinstance(userId, str) and str(userId).isdigit()):
-        target_id = int(userId)
-    elif isinstance(userId, str) and "USR-" in userId.upper():
-        digits = "".join(filter(str.isdigit, userId))
-        if digits:
-            target_id = int(digits)
-
-    user = None
-    if target_id is not None:
-        user = db.query(User).filter(User.user_id == target_id).first()
-    if not user:
-        user = db.query(User).filter(User.email.ilike(str(userId).strip())).first()
-
-    if not user:
-        raise NotFoundError("User", userId)
+    user = _resolve_admin_target_user(db, userId)
 
     # Prevent admin from deactivating self
     if user.user_id == current_user.user_id and not payload.is_active:
@@ -226,30 +339,22 @@ def update_user_status(
         )
         db.add(rev_entry)
 
-    db.commit()
-    db.refresh(user)
-
-    # Log audit event
+    # Record immutable audit event atomically with status change
     log_audit_event(
         db=db,
-        project_id=1,
+        project_id=None,
         actor_user_id=current_user.user_id,
         event_type="USER_STATUS_UPDATED",
         entity_type="USER",
         entity_id=user.user_id,
         event_description=f"User '{user.email}' status changed from {old_status} to {user.is_active}",
+        old_values={"is_active": old_status},
         new_values={"is_active": user.is_active}
     )
 
-    return UserResponse(
-        user_id=user.user_id,
-        full_name=user.full_name,
-        email=user.email,
-        is_active=user.is_active,
-        platform_role=user.role.role_name if user.role else "USER",
-        created_at=user.created_at,
-        updated_at=user.updated_at
-    )
+    db.commit()
+    db.refresh(user)
+    return _serialize_admin_user(db, user)
 
 @router.get(
     "/roles",
@@ -301,22 +406,7 @@ def update_user_role(
     current_user: User = Depends(require_platform_role("ADMIN")),
     db: Session = Depends(get_db)
 ):
-    target_id = None
-    if isinstance(userId, int) or (isinstance(userId, str) and str(userId).isdigit()):
-        target_id = int(userId)
-    elif isinstance(userId, str) and "USR-" in userId.upper():
-        digits = "".join(filter(str.isdigit, userId))
-        if digits:
-            target_id = int(digits)
-
-    user = None
-    if target_id is not None:
-        user = db.query(User).filter(User.user_id == target_id).first()
-    if not user:
-        user = db.query(User).filter(User.email.ilike(str(userId).strip())).first()
-
-    if not user:
-        raise NotFoundError("User", userId)
+    user = _resolve_admin_target_user(db, userId)
 
     new_role_name = payload.role.strip().upper()
     role_rec = db.query(Role).filter(Role.role_name.ilike(new_role_name)).first()
@@ -326,12 +416,10 @@ def update_user_role(
     old_role_name = user.role.role_name if user.role else "USER"
     user.role_id = role_rec.role_id
     user.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(user)
 
     log_audit_event(
         db=db,
-        project_id=1,
+        project_id=None,
         actor_user_id=current_user.user_id,
         event_type="USER_ROLE_CHANGED",
         entity_type="USER",
@@ -341,15 +429,9 @@ def update_user_role(
         new_values={"role": new_role_name}
     )
 
-    return UserResponse(
-        user_id=user.user_id,
-        full_name=user.full_name,
-        email=user.email,
-        is_active=user.is_active,
-        platform_role=role_rec.role_name,
-        created_at=user.created_at,
-        updated_at=user.updated_at
-    )
+    db.commit()
+    db.refresh(user)
+    return _serialize_admin_user(db, user)
 
 @router.patch(
     "/projects/{projectId}/status",
@@ -374,8 +456,6 @@ def update_project_status(
     old_status = project.status
     project.status = db_status
     project.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(project)
 
     log_audit_event(
         db=db,
@@ -388,6 +468,9 @@ def update_project_status(
         old_values={"status": old_status},
         new_values={"status": raw_status, "db_status": db_status, "reason": payload.reason}
     )
+
+    db.commit()
+    db.refresh(project)
 
     return {
         "project_id": project.project_id,

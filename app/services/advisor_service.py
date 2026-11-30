@@ -362,10 +362,35 @@ def accept_advisor_invitation(db: Session, project_id: int, invitation_id: int, 
     if invitation.advisor_email.strip().lower() != actor.email.strip().lower():
         raise ForbiddenError("Only the invited advisor may accept this invitation.")
 
+    now = datetime.now(timezone.utc)
     if invitation.invitation_status != "PENDING":
+        if invitation.invitation_status == "ACCEPTED":
+            # Ensure active ProjectMember row exists cleanly on idempotent accept retry
+            target_user = db.query(User).filter(User.email.ilike(invitation.advisor_email.strip())).first() or actor
+            existing_mem = db.query(ProjectMember).filter(
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == target_user.user_id
+            ).first()
+            if existing_mem:
+                if existing_mem.member_status != "ACTIVE":
+                    existing_mem.member_status = "ACTIVE"
+                    existing_mem.service_role = invitation.access_level
+                    existing_mem.service_scope = ROLE_TO_DEFAULT_SCOPE.get(invitation.access_level, "REGULATORY_ADVICE_SUPPORT")
+                    db.commit()
+            else:
+                db.add(ProjectMember(
+                    project_id=project_id,
+                    user_id=target_user.user_id,
+                    service_role=invitation.access_level,
+                    service_scope=ROLE_TO_DEFAULT_SCOPE.get(invitation.access_level, "REGULATORY_ADVICE_SUPPORT"),
+                    member_status="ACTIVE",
+                    joined_at=now
+                ))
+                db.commit()
+            db.refresh(invitation)
+            return invitation
         raise ConflictError(f"Invitation is already {invitation.invitation_status}")
 
-    now = datetime.now(timezone.utc)
     exp = _normalize_utc(invitation.expires_at)
     if exp is not None and exp < now:
         invitation.invitation_status = "EXPIRED"
@@ -377,8 +402,8 @@ def accept_advisor_invitation(db: Session, project_id: int, invitation_id: int, 
     invitation.invitation_status = "ACCEPTED"
     invitation.accepted_at = now
 
-    # Grant active project membership ONLY upon explicit invitation acceptance
-    target_user = db.query(User).filter(User.email.ilike(invitation.advisor_email.strip())).first()
+    # Grant active project membership ONLY upon explicit invitation acceptance (preferring verified actor)
+    target_user = db.query(User).filter(User.email.ilike(invitation.advisor_email.strip())).first() or actor
     if target_user:
         existing_mem = db.query(ProjectMember).filter(
             ProjectMember.project_id == project_id,

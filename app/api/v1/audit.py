@@ -72,6 +72,6 @@ def list_global_audit_events(
         )
         if event_type:
             query = query.filter(AuditEvent.event_type == event_type)
-        events = query.order_by(AuditEvent.created_at.desc()).limit(limit).all()
+        events = query.order_by(AuditEvent.created_at.desc(), AuditEvent.audit_event_id.desc()).limit(limit).all()
 
     return [_build_audit_response(e, db) for e in events]

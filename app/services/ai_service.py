@@ -1,5 +1,6 @@
 from typing import List
 from sqlalchemy.orm import Session
+from app.core.exceptions import ValidationError
 from app.models.regulatory import RegulatorySource
 from app.schemas.ai import CitationItem, RetrievalRequest, RetrievalResponse
 
@@ -12,10 +13,14 @@ def retrieve_grounded_sources(db: Session, project_id: int, request: RetrievalRe
     - Never fabricates citations
     - Returns 'NO_SOURCE_FOUND' when no suitable source matches
     """
-    tokens = [t.lower() for t in request.query.split() if len(t) > 2]
+    clean_query = (request.query or "").strip()
+    if len(clean_query) < 3 or len(clean_query) > 2000:
+        raise ValidationError("Query length must be between 3 and 2000 characters.")
+    safe_top_k = max(1, min(int(request.top_k), 20))
+    tokens = [t.lower() for t in clean_query.split() if len(t) > 2]
     sources = db.query(RegulatorySource).filter(RegulatorySource.validation_status == "VALIDATED").all()
 
-    matched: List[CitationItem] = []
+    matched: List[tuple[int, CitationItem]] = []
     for s in sources:
         searchable_text = f"{s.source_title} {s.topic} {s.relevance} {s.applicability_rationale}".lower()
         score = sum(1 for t in tokens if t in searchable_text)
@@ -32,7 +37,7 @@ def retrieve_grounded_sources(db: Session, project_id: int, request: RetrievalRe
             )))
 
     matched.sort(key=lambda x: x[0], reverse=True)
-    citations = [item[1] for item in matched[:request.top_k]]
+    citations = [item[1] for item in matched[:safe_top_k]]
 
     if citations:
         status = "GROUNDED_EVIDENCE_FOUND"

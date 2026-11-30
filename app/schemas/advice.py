@@ -38,7 +38,7 @@ class AdviceCreate(BaseModel):
     advice_text: str = Field(..., min_length=5, description="Full advisory observations and analysis")
     recommendation: str = Field(..., min_length=5, description="Actionable recommendation for project owners")
     assumptions: Optional[str] = Field("", description="Assumptions or operational context")
-    advice_status: Optional[str] = Field("SUBMITTED", description="Status: DRAFT, SUBMITTED, REVIEWED, or ARCHIVED")
+    advice_status: Optional[str] = Field("SUBMITTED", description="Status: DRAFT, SUBMITTED, REVIEWED, ACCEPTED, or ARCHIVED")
     source_links: Optional[List[AdviceSourceLinkCreate]] = Field(default=[], description="Regulatory sources backing this advice")
 
 class AdviceUpdate(BaseModel):
@@ -46,7 +46,7 @@ class AdviceUpdate(BaseModel):
     advice_text: Optional[str] = Field(None, min_length=5)
     recommendation: Optional[str] = Field(None, min_length=5)
     assumptions: Optional[str] = None
-    advice_status: Optional[str] = Field(None, description="Updated status: DRAFT, SUBMITTED, REVIEWED, or ARCHIVED")
+    advice_status: Optional[str] = Field(None, description="Updated status: DRAFT, SUBMITTED, REVIEWED, ACCEPTED, or ARCHIVED")
 
 class AdviceResponse(BaseModel):
     advice_id: int

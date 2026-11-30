@@ -11,16 +11,36 @@ from app.schemas.project import ProjectCreate, ProjectUpdate, DashboardSummary
 from app.services.audit_service import log_audit_event
 
 def calculate_project_progress(db: Session, project_id: int) -> int:
-    """Calculate dynamic project progress percentage based on completed regulatory requirements and advice."""
+    """Calculate dynamic project progress percentage across requirements, advice, and decisions (PROGRESS-01)."""
+    from app.models.decision import Decision
+
     total_reqs = db.query(RegulatoryRequirement).filter(RegulatoryRequirement.project_id == project_id).count()
-    if total_reqs == 0:
-        advice_count = db.query(Advice).filter(Advice.project_id == project_id).count()
-        return min(25, advice_count * 10) if advice_count > 0 else 0
     completed_reqs = db.query(RegulatoryRequirement).filter(
         RegulatoryRequirement.project_id == project_id,
         RegulatoryRequirement.requirement_status == "COMPLETED"
     ).count()
-    return round((completed_reqs / total_reqs) * 100)
+    submitted_advice = db.query(Advice).filter(
+        Advice.project_id == project_id,
+        Advice.advice_status.in_(["SUBMITTED", "REVIEWED"])
+    ).count()
+    reviewed_advice = db.query(Advice).filter(
+        Advice.project_id == project_id,
+        Advice.advice_status == "REVIEWED"
+    ).count()
+    decision_count = db.query(Decision).filter(Decision.project_id == project_id).count()
+
+    if total_reqs == 0:
+        advice_pct = min(15, submitted_advice * 15) if submitted_advice > 0 else 0
+        review_pct = min(15, (reviewed_advice + decision_count) * 15) if (reviewed_advice + decision_count) > 0 else 0
+        return min(30, advice_pct + review_pct)
+
+    if completed_reqs >= total_reqs:
+        return 100
+
+    req_pct = round((completed_reqs / total_reqs) * 70)
+    advice_pct = 15 if submitted_advice > 0 else 0
+    review_pct = 15 if (reviewed_advice > 0 or decision_count > 0) else 0
+    return min(100, req_pct + advice_pct + review_pct)
 
 def create_project(db: Session, request: ProjectCreate, creator: User) -> Project:
     """Transactionally create project, profile, owner membership and audit event."""
@@ -415,6 +435,12 @@ def delete_project(db: Session, project_id: Union[int, str], actor: User) -> dic
     from app.models.audit import AuditEvent
     from app.models.decision import Decision
     from app.models.readiness import ReadinessItem
+    from app.security.rag_gateway_guard import (
+        record_recovery_pending,
+        record_revocation_tombstone_project,
+    )
+    from app.security.rag_lock_manager import project_coordination_lock
+    from app.services.rag_service import RAGServiceClient
 
     project = get_project_by_id(db, project_id)
     if project.status == "DISABLED":
@@ -424,7 +450,7 @@ def delete_project(db: Session, project_id: Union[int, str], actor: User) -> dic
     pcode = project.project_code
     pname = project.project_name
 
-    # Defense-in-depth: Verify actor is an active project OWNER (or creator if ADMIN? Require OWNER membership/creator)
+    # Defense-in-depth: Verify actor is an active project OWNER or creator
     is_owner = (
         db.query(ProjectMember)
         .filter(
@@ -438,62 +464,93 @@ def delete_project(db: Session, project_id: Union[int, str], actor: User) -> dic
     if not is_owner:
         raise ForbiddenError("Only the project owner may delete this project.")
 
-    # 1. Preserve immutable AuditEvent trail by unlinking foreign key reference
-    db.query(AuditEvent).filter(AuditEvent.project_id == pid).update(
-        {"project_id": None}, synchronize_session=False
-    )
+    with project_coordination_lock(db, pid):
+        # Phase 1: Commit durable project deletion tombstone before calling :8001
+        fence_epoch = record_revocation_tombstone_project(
+            db=db,
+            project_id=pid,
+            project_code=pcode,
+            actor_user_id=actor.user_id,
+        )
+        db.commit()
 
-    # 2. Delete dependent tables in strict topological FK order
-    db.query(Decision).filter(Decision.project_id == pid).delete(synchronize_session=False)
-    db.query(ConflictGap).filter(ConflictGap.project_id == pid).delete(synchronize_session=False)
+        # Phase 2: Purge tenant vectors synchronously on :8001 (log RAG_RECOVERY_PENDING if unreachable)
+        try:
+            RAGServiceClient().purge_tenant_project(
+                project_id=pid,
+                actor_user_id=actor.user_id,
+                fence_epoch=fence_epoch,
+            )
+        except Exception as exc:
+            record_recovery_pending(
+                db,
+                project_id_for_audit=None,
+                entity_type="PROJECT",
+                entity_id=pid,
+                actor_user_id=actor.user_id,
+                action="DELETE_PROJECT_VECTORS",
+                project_id_ref=pid,
+                fence_epoch=fence_epoch,
+                error_reason=str(exc),
+            )
 
-    analysis_ids = [r[0] for r in db.query(AIAnalysis.analysis_id).filter(AIAnalysis.project_id == pid).all()]
-    advice_ids = [r[0] for r in db.query(Advice.advice_id).filter(Advice.project_id == pid).all()]
+        # Phase 3: Preserve immutable AuditEvent trail by unlinking FK reference and delete dependents
+        db.query(AuditEvent).filter(AuditEvent.project_id == pid).update(
+            {"project_id": None}, synchronize_session=False
+        )
 
-    if analysis_ids:
-        db.query(AIAnalysisAdvice).filter(AIAnalysisAdvice.analysis_id.in_(analysis_ids)).delete(synchronize_session=False)
-        db.query(AIAnalysisSource).filter(AIAnalysisSource.analysis_id.in_(analysis_ids)).delete(synchronize_session=False)
-    if advice_ids:
-        db.query(AIAnalysisAdvice).filter(AIAnalysisAdvice.advice_id.in_(advice_ids)).delete(synchronize_session=False)
-        db.query(AdviceSourceLink).filter(AdviceSourceLink.advice_id.in_(advice_ids)).delete(synchronize_session=False)
+        db.query(Decision).filter(Decision.project_id == pid).delete(synchronize_session=False)
 
-    db.query(AIAnalysis).filter(AIAnalysis.project_id == pid).delete(synchronize_session=False)
-    db.query(Advice).filter(Advice.project_id == pid).delete(synchronize_session=False)
-    db.query(ReadinessItem).filter(ReadinessItem.project_id == pid).delete(synchronize_session=False)
-    db.query(RegulatoryRequirement).filter(RegulatoryRequirement.project_id == pid).delete(synchronize_session=False)
-    db.query(AdvisorInvitation).filter(AdvisorInvitation.project_id == pid).delete(synchronize_session=False)
+        ai_subq = db.query(AIAnalysis.analysis_id).filter(AIAnalysis.project_id == pid)
+        adv_subq = db.query(Advice.advice_id).filter(Advice.project_id == pid)
 
-    attachments = db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).all()
-    for att in attachments:
-        storage_path = getattr(att, "storage_path", None)
-        if storage_path and os.path.isfile(storage_path):
-            try:
-                os.remove(storage_path)
-            except OSError:
-                pass
-    db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).delete(synchronize_session=False)
+        db.query(ConflictGap).filter(
+            (ConflictGap.project_id == pid) | (ConflictGap.analysis_id.in_(ai_subq))
+        ).delete(synchronize_session=False)
+        db.query(AIAnalysisAdvice).filter(
+            AIAnalysisAdvice.analysis_id.in_(ai_subq) | AIAnalysisAdvice.advice_id.in_(adv_subq)
+        ).delete(synchronize_session=False)
+        db.query(AIAnalysisSource).filter(AIAnalysisSource.analysis_id.in_(ai_subq)).delete(synchronize_session=False)
+        db.query(AdviceSourceLink).filter(AdviceSourceLink.advice_id.in_(adv_subq)).delete(synchronize_session=False)
 
-    db.query(ProjectMember).filter(ProjectMember.project_id == pid).delete(synchronize_session=False)
-    db.query(ProjectProfile).filter(ProjectProfile.project_id == pid).delete(synchronize_session=False)
-    db.query(Project).filter(Project.project_id == pid).delete(synchronize_session=False)
-    db.flush()
+        db.query(AIAnalysis).filter(AIAnalysis.project_id == pid).delete(synchronize_session=False)
+        db.query(Advice).filter(Advice.project_id == pid).delete(synchronize_session=False)
+        db.query(ReadinessItem).filter(ReadinessItem.project_id == pid).delete(synchronize_session=False)
+        db.query(RegulatoryRequirement).filter(RegulatoryRequirement.project_id == pid).delete(synchronize_session=False)
+        db.query(AdvisorInvitation).filter(AdvisorInvitation.project_id == pid).delete(synchronize_session=False)
 
-    log_audit_event(
-        db=db,
-        project_id=None,
-        actor_user_id=actor.user_id,
-        event_type="PROJECT_DELETED",
-        entity_type="PROJECT",
-        entity_id=pid,
-        event_description=f"Project '{pname}' ({pcode}) removed by {actor.full_name or actor.email}",
-        old_values={"project_id": pid, "project_code": pcode, "project_name": pname},
-    )
+        attachments = db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).all()
+        storage_paths = [getattr(att, "storage_path", None) for att in attachments]
+        db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).delete(synchronize_session=False)
 
-    db.commit()
-    return {
-        "status": "deleted",
-        "success": True,
-        "project_id": pid,
-        "project_code": pcode,
-        "message": f"Project '{pname}' ({pcode}) permanently removed.",
-    }
+        db.query(ProjectMember).filter(ProjectMember.project_id == pid).delete(synchronize_session=False)
+        db.query(ProjectProfile).filter(ProjectProfile.project_id == pid).delete(synchronize_session=False)
+        db.query(Project).filter(Project.project_id == pid).delete(synchronize_session=False)
+        db.flush()
+
+        log_audit_event(
+            db=db,
+            project_id=None,
+            actor_user_id=actor.user_id,
+            event_type="PROJECT_DELETED",
+            entity_type="PROJECT",
+            entity_id=pid,
+            event_description=f"Project '{pname}' ({pcode}) removed by {actor.full_name or actor.email}",
+            old_values={"project_id": pid, "project_code": pcode, "project_name": pname},
+        )
+        db.commit()
+
+        for sp in storage_paths:
+            if sp and os.path.isfile(sp):
+                try:
+                    os.remove(sp)
+                except OSError:
+                    pass
+
+        return {
+            "status": "deleted",
+            "success": True,
+            "project_id": pid,
+            "project_code": pcode,
+            "message": f"Project '{pname}' ({pcode}) permanently removed.",
+        }

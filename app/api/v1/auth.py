@@ -110,10 +110,8 @@ def password_reset_endpoint(
     http_request: Request,
     db: Session = Depends(get_db)
 ):
-    client_ip = http_request.client.host if http_request.client else "127.0.0.1"
-    forwarded = http_request.headers.get("x-forwarded-for")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
+    from app.core.rate_limit import get_client_ip
+    client_ip = get_client_ip(http_request)
     return request_password_reset(db=db, request=request, client_ip=client_ip)
 
 @router.post(
