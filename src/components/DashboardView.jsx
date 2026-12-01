@@ -16,6 +16,7 @@ import {
   getProjectAuditEvents,
   updateProjectStatus,
   downloadProjectAttachment,
+  openProjectAttachment,
 } from '../services/projectService';
 import { getCurrentUser, logoutUser } from '../services/authService';
 import { getAdvisors, getEligibleAdvisors, selectProjectAdvisor, getProjectMembers } from '../services/advisorService';
@@ -508,7 +509,27 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     }
   };
 
-  // FE-03: Authenticated PDF Attachment Download with Bearer Token
+  // FE-03: Authenticated PDF Attachment Open & Download with Bearer Token
+  const handleOpenAttachment = async (doc) => {
+    const targetProj = selectedProject || allProjects[0];
+    const pid = targetProj?.project_id || targetProj?.id;
+    const attId = doc?.attachment_id || doc?.id;
+    if (!pid || !attId) {
+      setToastMessage('Unable to open: project or attachment identifier missing.');
+      setTimeout(() => setToastMessage(null), 3000);
+      return;
+    }
+    setDownloadingDocId(attId);
+    try {
+      await openProjectAttachment(pid, attId);
+    } catch (err) {
+      setToastMessage(`Open PDF failed: ${err.message}`);
+      setTimeout(() => setToastMessage(null), 3500);
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
+
   const handleDownloadAttachment = async (doc) => {
     const targetProj = selectedProject || allProjects[0];
     const pid = targetProj?.project_id || targetProj?.id;
@@ -2518,6 +2539,16 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                           </div>
 
                           <div className="flex items-center gap-2.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={downloadingDocId === (doc.attachment_id || doc.id)}
+                              onClick={() => handleOpenAttachment(doc)}
+                              className="text-slate-300 hover:text-amber-300 disabled:opacity-50 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-colors px-2.5 py-1.5 rounded-lg border border-slate-700/70 hover:bg-slate-800/60"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Open PDF</span>
+                            </button>
+
                             <button
                               type="button"
                               disabled={downloadingDocId === (doc.attachment_id || doc.id)}

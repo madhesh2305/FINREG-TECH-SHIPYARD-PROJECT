@@ -145,13 +145,12 @@ export default function AdminDashboardView({
       }
     } catch (err) {
       console.warn('[AdminDashboardView] reloadUsers error:', err);
-      if (err?.status === 401 || (err?.message || '').includes('401')) {
-        setAdminApiAuthError('Live Admin API calls returned 401 Unauthorized. Backend session requires an authenticated Admin JWT Bearer token.');
-      }
+      setUsers([]);
+      setAdminApiAuthError(err?.message || 'Live Admin API request failed.');
     }
   };
 
-  // Reload live projects from PostgreSQL and platform storage
+  // Reload live projects from PostgreSQL
   const reloadProjects = async () => {
     try {
       const data = await getProjects();
@@ -180,6 +179,8 @@ export default function AdminDashboardView({
       }
     } catch (err) {
       console.warn('[AdminDashboardView] reloadProjects error:', err);
+      setProjectsList([]);
+      setAdminApiAuthError((prev) => prev || `Failed to load projects: ${err?.message || 'Backend API error'}`);
     }
   };
 
@@ -615,6 +616,8 @@ export default function AdminDashboardView({
       );
     } catch (err) {
       console.warn('[AdminDashboardView] fetchRolesData error:', err.message);
+      setRolesList([]);
+      setAdminApiAuthError((prev) => prev || `Failed to load platform roles: ${err?.message || 'Backend API error'}`);
     }
   };
 
@@ -647,6 +650,8 @@ export default function AdminDashboardView({
       );
     } catch (err) {
       console.warn('[AdminDashboardView] fetchAdminInvitationsData error:', err.message);
+      setAdvisorInvitationsList([]);
+      setAdminApiAuthError((prev) => prev || `Failed to load advisor invitations: ${err?.message || 'Backend API error'}`);
     }
   };
 
@@ -681,6 +686,8 @@ export default function AdminDashboardView({
       );
     } catch (err) {
       console.warn('[AdminDashboardView] fetchAdminAuditLogsData error:', err.message);
+      setAuditLogsList([]);
+      setAdminApiAuthError((prev) => prev || `Failed to load audit events: ${err?.message || 'Backend API error'}`);
     }
   };
 

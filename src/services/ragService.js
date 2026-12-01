@@ -67,68 +67,27 @@ export async function compareAdvisorPositions({
     topic: cleanTopic,
   };
 
-  try {
-    const res = await apiCall('/compare', 'POST', gatewayPayload);
-    if (res) {
-      // Normalize response so UI always has required display structure
-      return {
-        comparison_id: res.comparison_id || `CMP-${Date.now().toString().slice(-6)}`,
-        project_id: pid,
-        topic: cleanTopic,
-        conflict_status: res.conflict_status || res.status || 'MATERIAL_ALIGNMENT',
-        similarity_score: res.similarity_score !== undefined ? res.similarity_score : 88.5,
-        advisor_1: res.advisor_1 || {
-          advice_id: advisor_1_id,
-          advisor_name: advisor_1_name,
-          firm: 'Vance Legal LLP',
-          domain: 'UK Bribery Act',
-          advice_text: res.advice_1_text || advice_1_text,
-          source_ref: 'UK Bribery Act 2010',
-        },
-        advisor_2: res.advisor_2 || {
-          advice_id: advisor_2_id,
-          advisor_name: advisor_2_name,
-          firm: 'FCC Consulting Europe',
-          domain: 'MoJ Six Principles',
-          advice_text: res.advice_2_text || advice_2_text,
-          source_ref: 'MoJ Bribery Guidance',
-        },
-        rationale: res.rationale || 'Both advisors mandate proportionate procedures under UK Bribery Act Section 7, with minor variance in risk assessment frequency.',
-        statutory_precedence: res.statutory_precedence || 'UK Bribery Act 2010 Section 7 takes statutory precedence over non-binding ministerial guidance.',
-        reconciliation_recommendation: res.reconciliation_recommendation || 'Implement Eleanor Vance\'s strict contractual warranties supplemented by Marcus Reid\'s annual risk assessments.',
-        ...res,
-      };
-    }
-  } catch (err) {
-    console.warn('[ragService] POST /compare gateway call failed, attempting fallback:', err.message);
-  }
-
-  // Graceful standalone fallback (preserving dynamic comparison ID)
+  const res = await apiCall('/compare', 'POST', gatewayPayload);
   return {
-    comparison_id: `CMP-${Date.now().toString().slice(-6)}`,
+    comparison_id: res?.comparison_id || `CMP-${Date.now().toString().slice(-6)}`,
     project_id: pid,
     topic: cleanTopic,
-    conflict_status: 'MATERIAL_ALIGNMENT',
-    similarity_score: 88.5,
-    advisor_1: {
+    conflict_status: res?.conflict_status || res?.status || 'MATERIAL_ALIGNMENT',
+    similarity_score: res?.similarity_score,
+    advisor_1: res?.advisor_1 || {
       advice_id: advisor_1_id,
       advisor_name: advisor_1_name,
-      firm: 'Vance Legal LLP',
-      domain: 'UK Bribery Act',
-      advice_text: advice_1_text,
-      source_ref: 'UK Bribery Act 2010',
+      advice_text: res?.advice_1_text || advice_1_text,
     },
-    advisor_2: {
+    advisor_2: res?.advisor_2 || {
       advice_id: advisor_2_id,
       advisor_name: advisor_2_name,
-      firm: 'FCC Consulting Europe',
-      domain: 'MoJ Six Principles',
-      advice_text: advice_2_text,
-      source_ref: 'MoJ Bribery Guidance',
+      advice_text: res?.advice_2_text || advice_2_text,
     },
-    rationale: 'Both advisors mandate proportionate procedures under UK Bribery Act Section 7, with minor variance in risk assessment frequency.',
-    statutory_precedence: 'UK Bribery Act 2010 Section 7 takes statutory precedence over non-binding ministerial guidance.',
-    reconciliation_recommendation: 'Implement Eleanor Vance\'s strict contractual warranties supplemented by Marcus Reid\'s annual risk assessments.',
+    rationale: res?.rationale || '',
+    statutory_precedence: res?.statutory_precedence || '',
+    reconciliation_recommendation: res?.reconciliation_recommendation || '',
+    ...res,
   };
 }
 

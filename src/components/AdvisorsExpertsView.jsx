@@ -213,32 +213,18 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
     if (e) e.preventDefault();
     if (!modalAdvisor || isSubmittingInvite) return;
 
-    setIsSubmittingInvite(true);
     const targetProjectObj = projectOptions.find((p) => p.name === modalProject) || activeProject || projectOptions[0];
-    const targetProjectId = targetProjectObj?.id || targetProjectObj?.project_id || 1;
+    const targetProjectId = targetProjectObj?.id || targetProjectObj?.project_id || targetProjectObj?.project_code;
+    if (!targetProjectId) {
+      setToastMsg('No active project selected. Please create or select a project before inviting an advisor.');
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
+
+    setIsSubmittingInvite(true);
 
     try {
-      // 1. Optimistically update advisor state IMMEDIATELY so UI responds instantly
-      setAdvisors((prevAdvisors) =>
-        prevAdvisors.map((a) => {
-          if (
-            a.id === modalAdvisor.id ||
-            (a.email && modalAdvisor.email && a.email.toLowerCase() === modalAdvisor.email.toLowerCase())
-          ) {
-            return {
-              ...a,
-              isPending: true,
-              isInvited: true,
-              status: 'Invited',
-              statusColor: 'bg-amber-950/60 text-amber-300 border-amber-800/80',
-              dotColor: 'bg-amber-400',
-            };
-          }
-          return a;
-        })
-      );
-
-      // 2. Dispatch invitation via service (handles both PostgreSQL backend and persistent local storage)
+      // Dispatch invitation via live backend service (only update UI after verified HTTP success)
       let builderUser = currentUser;
       if (!builderUser) {
         try {
@@ -247,8 +233,8 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
         } catch (e) {}
       }
 
-      const projName = modalProject || targetProjectObj?.name || targetProjectObj?.project_name || 'AML Compliance Framework';
-      const invitingBuilderName = builderUser?.name || builderUser?.full_name || targetProjectObj?.owner || targetProjectObj?.owner_name || activeProject?.owner || 'Jun Developer';
+      const projName = modalProject || targetProjectObj?.name || targetProjectObj?.project_name || 'Compliance Project';
+      const invitingBuilderName = builderUser?.name || builderUser?.full_name || targetProjectObj?.owner || targetProjectObj?.owner_name || activeProject?.owner || 'Project Owner';
       const invitingBuilderEmail = builderUser?.email || 'builder@gmail.com';
       const invitingBuilderOrg = builderUser?.organization || 'FinRegTech ShipYard';
       const invitingBuilderRole = builderUser?.role || builderUser?.platform_role || 'Builder / Project Owner';
@@ -273,26 +259,9 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
       if (onInviteAdvisor) onInviteAdvisor(modalAdvisor);
       await fetchLiveAdvisors();
     } catch (err) {
-      console.warn('sendAdvisorInvitation notice:', err);
-      // Ensure advisor stays marked as Invited in local state
-      setAdvisors((prevAdvisors) =>
-        prevAdvisors.map((a) =>
-          a.id === modalAdvisor.id ||
-          (a.email && modalAdvisor.email && a.email.toLowerCase() === modalAdvisor.email.toLowerCase())
-            ? {
-                ...a,
-                isPending: true,
-                isInvited: true,
-                status: 'Invited',
-                statusColor: 'bg-amber-950/60 text-amber-300 border-amber-800/80',
-                dotColor: 'bg-amber-400',
-              }
-            : a
-        )
-      );
-      setToastMsg(`Invitation issued to ${modalAdvisor.name}. Status updated to Invited.`);
-      setIsInviteModalOpen(false);
-      setTimeout(() => setToastMsg(null), 3500);
+      console.warn('sendAdvisorInvitation failed:', err);
+      setToastMsg(`Invitation failed: ${err.message || 'Backend API error'}`);
+      setTimeout(() => setToastMsg(null), 4000);
     } finally {
       setIsSubmittingInvite(false);
     }
@@ -300,35 +269,40 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
   // Cancel Invitation -> Removes advisor from "My Invited Advisors" and re-enables "Invite" button
   const handleCancelInvitation = async (adv) => {
-    const projId = activeProject?.project_id || activeProject?.id || 1;
+    const projId = activeProject?.project_id || activeProject?.id || activeProject?.project_code;
+    if (!projId) {
+      setToastMsg('No active project selected. Unable to cancel invitation.');
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
     const invId = adv.invitationId || adv.invitation_id || adv.id;
 
-    // 1. Cancel via backend API and remove from local persistent storage
     try {
       await cancelAdvisorInvitation(projId, invId, adv.email || adv.id);
+      setAdvisors((prevAdvisors) =>
+        prevAdvisors.map((a) =>
+          a.id === adv.id || (a.email && adv.email && a.email.toLowerCase() === adv.email.toLowerCase())
+            ? {
+                ...a,
+                isInvited: false,
+                isPending: false,
+                isAccepted: false,
+                isMember: false,
+                status: 'Available',
+                statusColor: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80',
+                dotColor: 'bg-emerald-500',
+              }
+            : a
+        )
+      );
+      await fetchLiveAdvisors();
+      setToastMsg(`Invitation cancelled for ${adv.name}. "Invite" button re-enabled.`);
+      setTimeout(() => setToastMsg(null), 3000);
     } catch (e) {
-      removeLocalAdvisorInvitation(adv.email || adv.id);
+      console.warn('cancelAdvisorInvitation failed:', e);
+      setToastMsg(`Failed to cancel invitation: ${e.message || 'Backend API error'}`);
+      setTimeout(() => setToastMsg(null), 4000);
     }
-
-    // 2. Update state immediately
-    setAdvisors((prevAdvisors) =>
-      prevAdvisors.map((a) =>
-        a.id === adv.id || (a.email && adv.email && a.email.toLowerCase() === adv.email.toLowerCase())
-          ? {
-              ...a,
-              isInvited: false,
-              isPending: false,
-              isAccepted: false,
-              isMember: false,
-              status: 'Available',
-              statusColor: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80',
-              dotColor: 'bg-emerald-500',
-            }
-          : a
-      )
-    );
-    setToastMsg(`Invitation cancelled for ${adv.name}. "Invite" button re-enabled.`);
-    setTimeout(() => setToastMsg(null), 3000);
   };
 
   const handleProfileClick = (adv) => {

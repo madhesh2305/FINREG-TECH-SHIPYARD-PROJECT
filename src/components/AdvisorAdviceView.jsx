@@ -9,46 +9,52 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [adviceList, setAdviceList] = useState([]);
 
+  const mapAdviceRecords = (data) =>
+    Array.isArray(data)
+      ? data.map((r, idx) => ({
+          id: `ADV-${r.advice_id || idx + 1}`,
+          advice_id: r.advice_id,
+          advisor: r.advisor_name || 'Advisor',
+          expertise: r.advisor_organization || 'Regulatory Advisory',
+          requirement: r.title || 'Requirement Review',
+          project: activeProject?.name || `Project ${r.project_id}`,
+          source: r.source_links?.[0]?.source_title || 'Regulatory Standard',
+          authority: 'Supervisory Authority',
+          adviceSummary: (r.advice_text || r.recommendation || '').slice(0, 42) + '...',
+          recommendation: r.recommendation || '',
+          comments: r.advice_text || '',
+          attachment: r.assumptions || 'Advisory-Notes.pdf',
+          dateSubmitted: r.submitted_at
+            ? new Date(r.submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+            : 'Recently',
+          status: r.display_status || (r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED' ? 'Accepted' : 'Pending Review'),
+          statusBadge:
+            r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED'
+              ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
+              : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
+          dotColor: r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED' ? 'bg-emerald-500' : 'bg-amber-500',
+        }))
+      : [];
+
   useEffect(() => {
     let isMounted = true;
     async function loadAdvice() {
-      const pid = activeProject?.id || activeProject?.project_id || (activeProject?.code || 'PRJ-4F46B1');
+      const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
+      if (!pid) {
+        if (isMounted) setAdviceList([]);
+        return;
+      }
       try {
         const data = await getProjectAdvice(pid);
         if (isMounted) {
-          if (Array.isArray(data)) {
-            setAdviceList(
-              data.map((r, idx) => ({
-                id: `ADV-${r.advice_id || idx + 1}`,
-                advice_id: r.advice_id,
-                advisor: r.advisor_name || 'Advisor',
-                expertise: r.advisor_organization || 'Regulatory Advisory',
-                requirement: r.title || 'Requirement Review',
-                project: activeProject?.name || `Project ${r.project_id}`,
-                source: r.source_links?.[0]?.source_title || 'Regulatory Standard',
-                authority: 'Supervisory Authority',
-                adviceSummary: (r.advice_text || r.recommendation || '').slice(0, 42) + '...',
-                recommendation: r.recommendation || '',
-                comments: r.advice_text || '',
-                attachment: r.assumptions || 'Advisory-Notes.pdf',
-                dateSubmitted: r.submitted_at
-                  ? new Date(r.submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Recently',
-                status: r.display_status || (r.advice_status === 'REVIEWED' ? 'Accepted' : 'Pending Review'),
-                statusBadge:
-                  r.advice_status === 'REVIEWED'
-                    ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-                    : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-                dotColor: r.advice_status === 'REVIEWED' ? 'bg-emerald-500' : 'bg-amber-500',
-              }))
-            );
-          } else {
-            setAdviceList([]);
-          }
+          setAdviceList(mapAdviceRecords(data));
         }
       } catch (err) {
         console.warn('[AdvisorAdviceView] Failed to fetch live advice:', err.message);
-        if (isMounted) setAdviceList([]);
+        if (isMounted) {
+          setAdviceList([]);
+          setStatusError(`Failed to load project advice: ${err.message || 'Server error'}`);
+        }
       }
     }
     loadAdvice();
@@ -59,14 +65,19 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
 
   const handleUpdateStatus = async (id, newStatus) => {
     const targetItem = adviceList.find((a) => a.id === id);
-    const pid = activeProject?.id || activeProject?.project_id || (activeProject?.code || 'PRJ-4F46B1');
+    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
     const backendStatus = newStatus === 'Accepted' ? 'REVIEWED' : 'SUBMITTED';
+
+    if (!pid) {
+      setStatusError('No active project selected. Unable to update advice status.');
+      return;
+    }
 
     // ADV-STATUS-02: Prevent accepting unconfirmed local timestamp IDs (e.g. 1796039046065)
     if (!targetItem?.advice_id || String(targetItem.advice_id).length > 11) {
       const isTimestampId = targetItem?.advice_id && String(targetItem.advice_id).length > 11;
       const warnMsg = isTimestampId
-        ? `Cannot accept: Advice record (ID: ${targetItem.advice_id}) is a client-side prototype record. The backend rejected the initial submission (HTTP 403 Forbidden).`
+        ? `Cannot accept: Advice record (ID: ${targetItem.advice_id}) is a client-side prototype record. The backend rejected the initial submission.`
         : 'Cannot accept: Advice record lacks a valid backend database ID.';
       setStatusError(warnMsg);
       setToastMsg('Status update blocked: Unverified backend ID');
@@ -80,35 +91,23 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
     try {
       await updateProjectAdvice(pid, targetItem.advice_id, { advice_status: backendStatus });
 
-      setAdviceList((prev) =>
-        prev.map((item) =>
-          item.id === id
-            ? {
-                ...item,
-                status: newStatus,
-                statusBadge:
-                  newStatus === 'Accepted'
-                    ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-                    : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-                dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
-              }
-            : item
-        )
-      );
+      // Refresh advice list directly from backend to verify persisted status
+      const refreshedData = await getProjectAdvice(pid);
+      const refreshedMapped = mapAdviceRecords(refreshedData);
 
-      if (selectedAdvice && selectedAdvice.id === id) {
-        setSelectedAdvice((prev) => ({
-          ...prev,
-          status: newStatus,
-          statusBadge:
-            newStatus === 'Accepted'
-              ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-              : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-          dotColor: newStatus === 'Accepted' ? 'bg-emerald-500' : 'bg-amber-500',
-        }));
+      if (refreshedMapped.length > 0) {
+        setAdviceList(refreshedMapped);
+        if (selectedAdvice && selectedAdvice.id === id) {
+          const refreshedSelected = refreshedMapped.find(
+            (item) => String(item.advice_id) === String(targetItem.advice_id) || item.id === id
+          );
+          if (refreshedSelected) {
+            setSelectedAdvice(refreshedSelected);
+          }
+        }
       }
 
-      setToastMsg(`Advice status updated to "${newStatus}" for ${id}`);
+      setToastMsg(`Advice status updated and verified from backend for ${id}`);
       setTimeout(() => setToastMsg(null), 3000);
     } catch (err) {
       console.warn('[AdvisorAdviceView] Backend status update failed:', err.message);

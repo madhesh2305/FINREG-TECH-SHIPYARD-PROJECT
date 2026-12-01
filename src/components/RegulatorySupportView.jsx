@@ -100,26 +100,36 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
         const liveData = await getRegulatoryRequirements();
         if (isMounted && Array.isArray(liveData) && liveData.length > 0) {
           // Normalize API items to frontend view schema
-          const mapped = liveData.map((item, idx) => ({
-            id: item.id || `REQ-${140 + idx}`,
-            requirement: item.title || item.requirement || 'Regulatory requirement',
-            authority: item.authority || 'FCA',
-            jurisdiction: item.jurisdiction || 'United Kingdom',
-            source: item.source || item.provenance || 'FCA Handbook',
-            reference: item.code || item.reference || 'SYSC 6.1',
-            dateVersion: item.dateVersion || item.lastReviewed || 'Release 126 · Sep 2026',
-            layer: item.category || item.layer || 'FCA Rules / Principles',
-            applicability: item.applicability || 'Applicable to all UK-authorised firms conducting customer onboarding',
-            validationStatus: item.validationStatus || item.status || 'Validated',
-            validationBadge: (item.validationStatus === 'Review due' || item.status === 'Review due')
-              ? 'border-amber-800/80 bg-amber-950/60 text-amber-400'
-              : 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
-            dotColor: (item.validationStatus === 'Review due' || item.status === 'Review due') ? 'bg-amber-500' : 'bg-emerald-500',
-            description: item.description || '',
-            officialSource: item.officialSource || 'Linked source record available in prototype',
-            notesLimitations: item.notesLimitations || 'This prototype does not claim legal validation. Interpretation and final applicability require appropriate human review.',
-            topic: item.topic || 'General',
-          }));
+          const mapped = liveData.map((item, idx) => {
+            const rawAuth = String(item.authority || 'FCA').trim();
+            const rawLayer = String(item.category || item.layer || '').trim();
+            const inferredJurisdiction =
+              item.jurisdiction ||
+              (rawAuth.toUpperCase().includes('EBA') || rawLayer.toUpperCase().includes('EU')
+                ? 'European Union'
+                : 'United Kingdom');
+
+            return {
+              id: item.id || `REQ-${140 + idx}`,
+              requirement: item.title || item.requirement || 'Regulatory requirement',
+              authority: rawAuth,
+              jurisdiction: inferredJurisdiction,
+              source: item.source || item.provenance || 'FCA Handbook',
+              reference: item.code || item.reference || 'SYSC 6.1',
+              dateVersion: item.dateVersion || item.lastReviewed || 'Release 126 · Sep 2026',
+              layer: rawLayer || 'FCA Rules / Principles',
+              applicability: item.applicability || 'Applicable to all UK-authorised firms conducting customer onboarding',
+              validationStatus: item.validationStatus || item.status || 'Validated',
+              validationBadge: (item.validationStatus === 'Review due' || item.status === 'Review due')
+                ? 'border-amber-800/80 bg-amber-950/60 text-amber-400'
+                : 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
+              dotColor: (item.validationStatus === 'Review due' || item.status === 'Review due') ? 'bg-amber-500' : 'bg-emerald-500',
+              description: item.description || '',
+              officialSource: item.officialSource || 'Linked source record available in prototype',
+              notesLimitations: item.notesLimitations || 'This prototype does not claim legal validation. Interpretation and final applicability require appropriate human review.',
+              topic: item.topic || 'General',
+            };
+          });
           setRequirementsList(mapped);
         }
       } catch (err) {
@@ -146,8 +156,21 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
       req.source.toLowerCase().includes(searchQuery.toLowerCase()) ||
       req.reference.toLowerCase().includes(searchQuery.toLowerCase());
 
-    const matchesJurisdiction =
-      jurisdictionFilter === 'All jurisdictions' || req.jurisdiction === jurisdictionFilter;
+    const matchesJurisdiction = (() => {
+      if (jurisdictionFilter === 'All jurisdictions') return true;
+      const reqJur = (req.jurisdiction || '').toLowerCase();
+      const targetJur = jurisdictionFilter.toLowerCase();
+      if (targetJur === 'european union') {
+        return reqJur.includes('european union') || reqJur === 'eu' || reqJur.startsWith('eu ') || reqJur.includes('(eu');
+      }
+      if (targetJur === 'united kingdom') {
+        return reqJur.includes('united kingdom') || reqJur === 'uk' || reqJur.startsWith('uk ');
+      }
+      if (targetJur.includes('global')) {
+        return reqJur.includes('global') || reqJur.includes('international');
+      }
+      return reqJur === targetJur;
+    })();
 
     const matchesAuthority =
       authorityFilter === 'All authorities' || req.authority === authorityFilter;

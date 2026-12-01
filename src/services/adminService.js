@@ -384,18 +384,12 @@ export function recordAdminAuditLog(event) {
  * Fetches platform-wide administrative statistics via GET /admin/stats
  */
 export async function getAdminStats() {
-  let stats = null;
-  try {
-    stats = await apiCall('/admin/stats', 'GET');
-  } catch (err) {
-    // backend offline
-  }
-
+  const stats = await apiCall('/admin/stats', 'GET');
   if (stats && typeof stats.total_users === 'number') {
     return stats;
   }
 
-  // Derive accurate stats from unified directory if backend is offline or returned zeroes
+  // Fallback only to live backend /admin/users count if /admin/stats omitted user count
   const allUsers = await getAdminUsers();
   const activeCount = allUsers.filter((u) => u.is_active || u.status === 'Active').length;
 
@@ -403,7 +397,7 @@ export async function getAdminStats() {
     total_users: allUsers.length,
     active_users: activeCount,
     total_projects: stats?.total_projects || 0,
-    regulatory_sources_count: stats?.regulatory_sources_count || 3,
+    regulatory_sources_count: stats?.regulatory_sources_count || 0,
     total_audit_events: stats?.total_audit_events || 0,
   };
 }
@@ -421,48 +415,25 @@ function normalizePlatformRole(roleStr) {
 
 /**
  * Fetches all registered users for administration via GET /admin/users
- * Merges PostgreSQL records with company-provisioned administrators and local accounts
+ * Strictly reflects backend PostgreSQL records without injecting demo/local accounts.
  */
 export async function getAdminUsers(roleFilter = null, statusFilter = null) {
-  let remoteUsers = [];
-  try {
-    let url = '/admin/users?';
-    if (roleFilter && roleFilter !== 'All roles') url += `role=${roleFilter.toUpperCase()}&`;
-    if (statusFilter && statusFilter !== 'All statuses') url += `status=${statusFilter.toUpperCase()}&`;
-    const cleanUrl = url.replace(/[?&]$/, '');
-    const data = await apiCall(cleanUrl, 'GET');
-    if (Array.isArray(data)) {
-      remoteUsers = data;
-    }
-  } catch (err) {
-    console.info('[adminService] Backend /admin/users not available or offline; querying unified local platform directory.');
-  }
+  let url = '/admin/users?';
+  if (roleFilter && roleFilter !== 'All roles') url += `role=${roleFilter.toUpperCase()}&`;
+  if (statusFilter && statusFilter !== 'All statuses') url += `status=${statusFilter.toUpperCase()}&`;
+  const cleanUrl = url.replace(/[?&]$/, '');
+  const data = await apiCall(cleanUrl, 'GET');
+  const remoteUsers = Array.isArray(data) ? data : (Array.isArray(data?.users) ? data.users : []);
 
-  const roleOverrides = getRoleOverrides();
-  const statusOverrides = getStatusOverrides();
-  const provisioned = getProvisionedAdmins();
-  const localAccountsMap = getLocalAccounts ? getLocalAccounts() : {};
-
-  // Build unified user directory keyed by lowercased email
-  const userMap = new Map();
-
-  // 1. Add remote users from PostgreSQL backend
-  for (const u of remoteUsers) {
+  const allUsers = remoteUsers.map((u) => {
     const email = (u.email || '').toLowerCase().trim();
-    const idKey = String(u.user_id || u.id || '').toLowerCase().trim();
-    const rawRole = normalizePlatformRole(u.platform_role || u.role || 'BUILDER');
+    const effectiveRole = normalizePlatformRole(u.platform_role || u.role || 'BUILDER');
+    const effectiveActive = u.is_active !== false && u.status !== 'Inactive';
 
-    const effectiveRole = roleOverrides[idKey] || roleOverrides[email] || rawRole;
-    const effectiveActive = statusOverrides[idKey] !== undefined
-      ? statusOverrides[idKey]
-      : statusOverrides[email] !== undefined
-      ? statusOverrides[email]
-      : (u.is_active !== false && u.status !== 'Inactive');
-
-    userMap.set(email, {
+    return {
       ...u,
       user_id: u.user_id || u.id,
-      id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : `USR-${Date.now()}`),
+      id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : undefined),
       name: u.full_name || u.name || email.split('@')[0],
       full_name: u.full_name || u.name || email.split('@')[0],
       email: email,
@@ -470,75 +441,13 @@ export async function getAdminUsers(roleFilter = null, statusFilter = null) {
       role: effectiveRole,
       is_active: effectiveActive,
       status: effectiveActive ? 'Active' : 'Inactive',
-      created_at: u.created_at || new Date().toISOString(),
-      updated_at: u.updated_at || new Date().toISOString(),
-    });
-  }
+      created_at: u.created_at || u.registered_at || null,
+      updated_at: u.updated_at || null,
+      last_login_at: u.last_login_at || u.last_login || null,
+    };
+  });
 
-  // 2. Merge company-provisioned administrators
-  for (const adm of provisioned) {
-    const email = (adm.email || '').toLowerCase().trim();
-    const idKey = String(adm.user_id || adm.id || '').toLowerCase().trim();
-    const effectiveRole = roleOverrides[idKey] || roleOverrides[email] || 'ADMIN';
-    const effectiveActive = statusOverrides[idKey] !== undefined
-      ? statusOverrides[idKey]
-      : (adm.is_active !== false && adm.status !== 'Inactive');
-
-    if (userMap.has(email)) {
-      // Overlay provisioned role
-      const existing = userMap.get(email);
-      userMap.set(email, {
-        ...existing,
-        platform_role: effectiveRole,
-        role: effectiveRole,
-        is_active: effectiveActive,
-        status: effectiveActive ? 'Active' : 'Inactive',
-      });
-    } else {
-      userMap.set(email, {
-        ...adm,
-        user_id: adm.user_id || Date.now(),
-        id: adm.id || `USR-${String(adm.user_id || Date.now()).slice(-3).padStart(3, '0')}`,
-        platform_role: effectiveRole,
-        role: effectiveRole,
-        is_active: effectiveActive,
-        status: effectiveActive ? 'Active' : 'Inactive',
-      });
-    }
-  }
-
-  // 3. Merge local accounts (pre-seeded builders, advisors, and newly signed-up users)
-  for (const [accEmail, accData] of Object.entries(localAccountsMap)) {
-    const email = accEmail.toLowerCase().trim();
-    if (!userMap.has(email) && accData?.user) {
-      const u = accData.user;
-      const idKey = String(u.user_id || u.id || '').toLowerCase().trim();
-      const rawRole = normalizePlatformRole(u.platform_role || u.role || 'BUILDER');
-      const effectiveRole = roleOverrides[idKey] || roleOverrides[email] || rawRole;
-      const effectiveActive = statusOverrides[idKey] !== undefined
-        ? statusOverrides[idKey]
-        : (u.is_active !== false && u.status !== 'Inactive');
-
-      userMap.set(email, {
-        ...u,
-        user_id: u.user_id || u.id || Date.now(),
-        id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : `USR-${Date.now()}`),
-        name: u.full_name || u.name || email.split('@')[0],
-        full_name: u.full_name || u.name || email.split('@')[0],
-        email: email,
-        platform_role: effectiveRole,
-        role: effectiveRole,
-        is_active: effectiveActive,
-        status: effectiveActive ? 'Active' : 'Inactive',
-        created_at: u.created_at || new Date().toISOString(),
-        updated_at: u.updated_at || new Date().toISOString(),
-      });
-    }
-  }
-
-  const allUsers = Array.from(userMap.values());
-
-  // Apply filters if provided
+  // Apply client-side filter consistency if provided
   return allUsers.filter((u) => {
     const r = (u.platform_role || u.role || '').toUpperCase();
     if (roleFilter && roleFilter !== 'All roles') {
@@ -558,198 +467,69 @@ export async function getAdminUsers(roleFilter = null, statusFilter = null) {
 
 /**
  * Updates a user account status (ACTIVE/INACTIVE) via PATCH /admin/users/{userId}/status
- * Gracefully persists status and records platform audit event.
+ * Throws backend errors without faking success locally.
  */
 export async function updateUserStatus(userId, status, userEmail = null) {
   const statusStr = typeof status === 'boolean' ? (status ? 'ACTIVE' : 'INACTIVE') : String(status).toUpperCase();
   const isActive = statusStr === 'ACTIVE';
 
-  try {
-    await apiCall(`/admin/users/${userId}/status`, 'PATCH', {
-      status: statusStr,
-      is_active: isActive,
-    });
-  } catch (err) {
-    console.info(`[adminService] /admin/users/${userId}/status backend call not present or offline. Applying locally.`);
-  }
+  const res = await apiCall(`/admin/users/${userId}/status`, 'PATCH', {
+    status: statusStr,
+    is_active: isActive,
+  });
 
-  // Resolve email if not provided
-  let cleanMail = (userEmail || '').toLowerCase().trim();
-  if (!cleanMail && userId && getLocalAccounts) {
-    const accounts = getLocalAccounts();
-    for (const [em, a] of Object.entries(accounts)) {
-      if (String(a.user?.user_id) === String(userId) || String(a.user?.id) === String(userId)) {
-        cleanMail = em.toLowerCase().trim();
-        break;
-      }
-    }
-  }
-
+  const cleanMail = (userEmail || '').toLowerCase().trim();
   if (userId) setStatusOverride(userId, isActive);
   if (cleanMail) setStatusOverride(cleanMail, isActive);
 
-  if (cleanMail && getLocalAccounts && saveLocalAccount) {
-    const accounts = getLocalAccounts();
-    const acc = accounts[cleanMail];
-    if (acc && acc.user) {
-      acc.user.is_active = isActive;
-      acc.user.status = isActive ? 'Active' : 'Inactive';
-      saveLocalAccount(cleanMail, acc.password, acc.user);
-    }
-  }
-
-  // Update provisioned admins list if present
-  try {
-    const list = getProvisionedAdmins();
-    let changed = false;
-    const updated = list.map((a) => {
-      if (
-        (cleanMail && (a.email || '').toLowerCase().trim() === cleanMail) ||
-        String(a.user_id || a.id) === String(userId)
-      ) {
-        changed = true;
-        return { ...a, is_active: isActive, status: isActive ? 'Active' : 'Inactive' };
-      }
-      return a;
-    });
-    if (changed) {
-      localStorage.setItem(PROVISIONED_ADMINS_KEY, JSON.stringify(updated));
-    }
-  } catch (e) {}
-
-  // Revoke / update current session if the deactivated user is currently stored
-  try {
-    const curRaw = localStorage.getItem('finreg_current_user');
-    if (curRaw) {
-      const cur = JSON.parse(curRaw);
-      if (
-        (cleanMail && cur.email && cur.email.toLowerCase() === cleanMail) ||
-        String(cur.user_id || cur.id) === String(userId)
-      ) {
-        cur.is_active = isActive;
-        cur.status = isActive ? 'Active' : 'Inactive';
-        localStorage.setItem('finreg_current_user', JSON.stringify(cur));
-      }
-    }
-  } catch (e) {}
-
-  recordAdminAuditLog({
-    event_type: 'User status updated',
-    action: isActive ? 'ACTIVATE_USER' : 'DEACTIVATE_USER',
-    resource: `User #${userId}`,
-    actor_email: 'admin@finreg.internal',
-    user: 'admin@finreg.internal',
-    affectedResource: cleanMail || `User #${userId}`,
-    description: `User account ${isActive ? 'activated' : 'deactivated'} for ${cleanMail || userId}`,
-    details: `Account status set to ${statusStr}`,
-  });
-
-  return { success: true, user_id: userId, is_active: isActive };
+  return res || { success: true, user_id: userId, is_active: isActive };
 }
 
 /**
- * Fetches roles and permissions definitions via GET /admin/roles
- * (API-ROLES-01: Exclusively calls supported GET /api/v1/admin/roles route)
+ * Fetches roles and permissions definitions exclusively via GET /admin/roles
  */
 export async function getRolesPermissions() {
-  try {
-    const data = await apiCall('/admin/roles', 'GET');
-    if (Array.isArray(data) && data.length > 0) return data;
-    if (data?.roles && Array.isArray(data.roles) && data.roles.length > 0) return data.roles;
-  } catch (err) {
-    console.warn('[adminService] GET /admin/roles returned:', err.message);
-  }
-  return DEFAULT_PLATFORM_ROLES;
+  const data = await apiCall('/admin/roles', 'GET');
+  if (Array.isArray(data)) return data;
+  if (data?.roles && Array.isArray(data.roles)) return data.roles;
+  return [];
 }
 
 /**
  * Updates a user's platform role: PATCH /admin/users/{userId}/role
- * (Item A-6: Updated to live backend method PATCH)
- * Seamlessly manages role updates and audits them across both backend and client state.
+ * Throws backend errors without simulating client-only role changes.
  */
 export async function updateUserRole(userId, role, userEmail = null) {
   const normRole = normalizePlatformRole(role);
-  let backendUpdated = false;
 
+  let res;
   try {
-    await apiCall(`/admin/users/${userId}/role`, 'PATCH', { role: normRole });
-    backendUpdated = true;
+    res = await apiCall(`/admin/users/${userId}/role`, 'PATCH', { role: normRole });
   } catch (err) {
-    try {
-      await apiCall(`/admin/users/${userId}/role`, 'PUT', { role: normRole });
-      backendUpdated = true;
-    } catch (_) {
-      console.info(`[adminService] /admin/users/${userId}/role endpoint not present on backend. Applying role change locally.`);
-    }
+    res = await apiCall(`/admin/users/${userId}/role`, 'PUT', { role: normRole });
   }
 
-  // Persist role override
   if (userId) setRoleOverride(userId, normRole);
   if (userEmail) setRoleOverride(userEmail, normRole);
 
-  // If local account exists, update its role
-  if (userEmail && getLocalAccounts && saveLocalAccount) {
-    const cleanMail = userEmail.toLowerCase().trim();
-    const accounts = getLocalAccounts();
-    const acc = accounts[cleanMail];
-    if (acc && acc.user) {
-      acc.user.role = normRole;
-      acc.user.platform_role = normRole;
-      saveLocalAccount(cleanMail, acc.password, acc.user);
-    }
-  }
-
-  // Update current session user if modifying self
-  try {
-    const curRaw = localStorage.getItem('finreg_current_user');
-    if (curRaw) {
-      const cur = JSON.parse(curRaw);
-      if (
-        (userEmail && cur.email && cur.email.toLowerCase() === userEmail.toLowerCase()) ||
-        String(cur.user_id || cur.id) === String(userId)
-      ) {
-        cur.role = normRole;
-        cur.platform_role = normRole;
-        localStorage.setItem('finreg_current_user', JSON.stringify(cur));
-      }
-    }
-  } catch (e) {}
-
-  // Record audit log for role change
-  recordAdminAuditLog({
-    event_type: 'Role changed',
-    action: 'UPDATE_ROLE',
-    resource: `User #${userId}`,
-    actor_email: 'admin@finreg.internal',
-    user: 'admin@finreg.internal',
-    affectedResource: userEmail || `User #${userId}`,
-    description: `Platform role updated to ${normRole} for ${userEmail || userId}`,
-    details: `Role permission boundary adjusted to ${normRole}`,
-  });
-
-  return { success: true, user_id: userId, platform_role: normRole, backendUpdated };
+  return res || { success: true, user_id: userId, platform_role: normRole, backendUpdated: true };
 }
 
 /**
  * Retrieves platform-wide advisor invitations: GET /admin/advisor-invitations
  */
 export async function getAdminAdvisorInvitations(status = null) {
-  try {
-    const url =
-      status && status !== 'All statuses'
-        ? `/admin/advisor-invitations?status=${status.toUpperCase()}`
-        : `/admin/advisor-invitations`;
-    const data = await apiCall(url, 'GET');
-    return Array.isArray(data) ? data : (data?.invitations || []);
-  } catch (err) {
-    return [];
-  }
+  const url =
+    status && status !== 'All statuses'
+      ? `/admin/advisor-invitations?status=${status.toUpperCase()}`
+      : `/admin/advisor-invitations`;
+  const data = await apiCall(url, 'GET');
+  return Array.isArray(data) ? data : (data?.invitations || []);
 }
 
 /**
  * Provisions a new company administrator: POST /admin/users
- * (Item A-6: Updated to live backend route POST /api/v1/admin/users)
- * Ensures provisioned administrators are immediately active, searchable, and capable of logging in.
+ * Throws backend errors instead of local-only provisioning.
  */
 export async function provisionAdmin(payload) {
   const cleanEmail = (payload.email || '').toLowerCase().trim();
@@ -760,28 +540,14 @@ export async function provisionAdmin(payload) {
     throw new Error('Administrator email and full name are required.');
   }
 
-  let resData = null;
-  try {
-    resData = await apiCall('/admin/users', 'POST', {
-      email: cleanEmail,
-      full_name: cleanName,
-      password: cleanPassword,
-      role: 'ADMIN',
-    });
-  } catch (err) {
-    try {
-      resData = await apiCall('/admin/users/provision-admin', 'POST', {
-        email: cleanEmail,
-        full_name: cleanName,
-        password: cleanPassword,
-        role: 'ADMIN',
-      });
-    } catch (_) {
-      console.info('[adminService] Backend provision admin endpoint offline. Provisioning administrator locally.');
-    }
-  }
+  const resData = await apiCall('/admin/users', 'POST', {
+    email: cleanEmail,
+    full_name: cleanName,
+    password: cleanPassword,
+    role: 'ADMIN',
+  });
 
-  const newUserId = resData?.user_id || Date.now();
+  const newUserId = resData?.user_id || resData?.id;
   const provisionedAdmin = {
     id: `USR-${String(newUserId).slice(-3).padStart(3, '0')}`,
     user_id: newUserId,
@@ -793,33 +559,11 @@ export async function provisionAdmin(payload) {
     is_active: true,
     status: 'Active',
     organization: 'FinRegTech Platform Administration',
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    created_at: resData?.created_at || new Date().toISOString(),
+    updated_at: resData?.updated_at || new Date().toISOString(),
   };
 
-  // Persist provisioned admin in vault
   saveProvisionedAdmin(provisionedAdmin);
-
-  // Save into local accounts vault so the admin can log in immediately with their credentials
-  if (saveLocalAccount) {
-    saveLocalAccount(cleanEmail, cleanPassword, provisionedAdmin);
-  }
-
-  // Ensure role is recorded in overrides
-  setRoleOverride(newUserId, 'ADMIN');
-  setRoleOverride(cleanEmail, 'ADMIN');
-
-  // Record audit log entry
-  recordAdminAuditLog({
-    event_type: 'Administrator provisioned',
-    action: 'PROVISION_ADMIN',
-    resource: 'Platform Administration',
-    actor_email: 'admin@finreg.internal',
-    user: 'admin@finreg.internal',
-    affectedResource: cleanEmail,
-    description: `Company administrator provisioned: ${cleanName} (${cleanEmail})`,
-    details: 'Company-provisioned Administrator privileges granted',
-  });
 
   return {
     success: true,
@@ -829,47 +573,18 @@ export async function provisionAdmin(payload) {
 }
 
 /**
- * Retrieves platform-wide audit events via GET /admin/audit-events
- * Merges backend immutable logs with client-side administrative action logs and seeded baseline events.
+ * Retrieves platform-wide audit events strictly from backend GET /admin/audit-events
  */
 export async function getAdminAuditEvents(eventType = null) {
-  let remoteEvents = [];
-  try {
-    const url =
-      eventType && eventType !== 'All events' && eventType !== 'All event types' && eventType !== 'All action types'
-        ? `/admin/audit-events?event_type=${encodeURIComponent(eventType)}`
-        : `/admin/audit-events`;
-    const data = await apiCall(url, 'GET');
-    if (Array.isArray(data)) remoteEvents = data;
-    else if (Array.isArray(data?.events)) remoteEvents = data.events;
-  } catch (err) {
-    // backend offline or error
-  }
-
-  // Retrieve locally recorded live logs
-  let localLogs = [];
-  try {
-    const raw = localStorage.getItem(ADMIN_AUDIT_LOGS_KEY);
-    localLogs = raw ? JSON.parse(raw) : [];
-  } catch (e) {}
-
-  // Merge: Live recorded logs + Remote backend events + Default seeded baseline logs
-  const combined = [...localLogs, ...remoteEvents];
-
-  // Guarantee seeded baseline logs are present so Audit Logs is never blank
-  const seenKeys = new Set(
-    combined.map((e) => e.audit_event_id || e.id || `${e.action}_${e.user || ''}`)
-  );
-  for (const def of DEFAULT_ADMIN_AUDIT_LOGS) {
-    const key = def.audit_event_id || def.id;
-    if (!seenKeys.has(key)) {
-      combined.push(def);
-      seenKeys.add(key);
-    }
-  }
+  const url =
+    eventType && eventType !== 'All events' && eventType !== 'All event types' && eventType !== 'All action types'
+      ? `/admin/audit-events?event_type=${encodeURIComponent(eventType)}`
+      : `/admin/audit-events`;
+  const data = await apiCall(url, 'GET');
+  const remoteEvents = Array.isArray(data) ? data : (Array.isArray(data?.events) ? data.events : []);
 
   // Sort chronological descending (most recent first)
-  combined.sort((a, b) => {
+  remoteEvents.sort((a, b) => {
     const timeA = new Date(a.created_at || a.timestamp || 0).getTime();
     const timeB = new Date(b.created_at || b.timestamp || 0).getTime();
     return timeB - timeA;
@@ -877,7 +592,7 @@ export async function getAdminAuditEvents(eventType = null) {
 
   if (eventType && eventType !== 'All events' && eventType !== 'All event types' && eventType !== 'All action types') {
     const cleanFilter = eventType.toLowerCase().trim().replace(/_/g, ' ');
-    return combined.filter((ev) => {
+    return remoteEvents.filter((ev) => {
       const actNorm = (ev.action || '').toLowerCase().replace(/_/g, ' ');
       const typeNorm = (ev.event_type || ev.category || ev.eventCategory || '').toLowerCase().replace(/_/g, ' ');
 
@@ -891,5 +606,5 @@ export async function getAdminAuditEvents(eventType = null) {
     });
   }
 
-  return combined;
+  return remoteEvents;
 }

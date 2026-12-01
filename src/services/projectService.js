@@ -253,43 +253,14 @@ export function normalizeProject(p, fallbackPayload = {}) {
 }
 
 /**
- * Fetches all authorized user projects from live PostgreSQL backend with persistent cache fallback.
+ * Fetches all authorized user projects strictly from live PostgreSQL backend.
  */
 export async function getProjects() {
-  let backendList = null;
-  try {
-    const data = await apiCall('/projects', 'GET');
-    if (Array.isArray(data)) {
-      backendList = data;
-    }
-  } catch (err) {
-    console.info('[projectService] getProjects API unreachable, checking user-scoped storage.');
+  const data = await apiCall('/projects', 'GET');
+  if (Array.isArray(data)) {
+    return data.map((p) => normalizeProject(p));
   }
-
-  const currentUser = getSavedCurrentUser();
-  const userRole = (currentUser?.platform_role || currentUser?.role || '').toUpperCase();
-  const isAdmin = userRole.includes('ADMIN');
-  const userEmail = (currentUser?.email || '').toLowerCase();
-  const userSaved = isAdmin ? getAllStoredProjects() : getUserProjects(userEmail);
-
-  if (Array.isArray(backendList)) {
-    const normalizedBackend = backendList.map((p) => normalizeProject(p));
-    const merged = [...normalizedBackend];
-    for (const saved of userSaved) {
-      const exists = merged.some(
-        (p) =>
-          String(p.id) === String(saved.id) ||
-          String(p.project_id) === String(saved.project_id) ||
-          p.name === saved.name
-      );
-      if (!exists) {
-        merged.unshift(saved);
-      }
-    }
-    return merged.map((p) => normalizeProject(p));
-  }
-
-  return userSaved.map((p) => normalizeProject(p));
+  return [];
 }
 
 // Deprecated local storage bridges redirected to live API (DEF-28)
@@ -304,68 +275,20 @@ export async function getProjectSummary() {
 }
 
 /**
- * Fetches single project details.
+ * Fetches single project details strictly from live backend.
  */
 export async function getProjectDetails(projectId) {
-  try {
-    const data = await apiCall(`/projects/${projectId}`, 'GET');
-    if (data) return normalizeProject(data);
-  } catch (err) {
-    console.warn('[projectService] getProjectDetails API warning:', err.message);
-  }
-
-  const currentUser = getSavedCurrentUser();
-  const userEmail = (currentUser?.email || '').toLowerCase();
-  const userSaved = getUserProjects(userEmail);
-  const found = userSaved.find(
-    (p) => String(p.id) === String(projectId) || String(p.project_id) === String(projectId)
-  );
-  if (found) return normalizeProject(found);
-
-  return normalizeProject({
-    id: projectId,
-    project_id: projectId,
-    name: `Project ${projectId}`,
-  });
+  const data = await apiCall(`/projects/${projectId}`, 'GET');
+  return data ? normalizeProject(data) : null;
 }
 
 /**
- * Creates a new project in PostgreSQL with seamless user persistence.
+ * Creates a new project in PostgreSQL backend.
+ * Throws backend errors without simulating offline local creation.
  */
 export async function createProject(projectPayload) {
-  const nowIso = new Date().toISOString();
-  const formattedToday = formatProjectDate(nowIso);
-  const normProject = normalizeProject({
-    id: `PRJ-${Date.now().toString().slice(-4)}`,
-    project_id: Date.now(),
-    name: projectPayload.name || projectPayload.project_name || 'New Compliance Project',
-    project_name: projectPayload.name || projectPayload.project_name || 'New Compliance Project',
-    type: projectPayload.type || projectPayload.regulatory_scope || 'AML / CTF',
-    regulatory_scope: projectPayload.type || projectPayload.regulatory_scope || 'AML / CTF',
-    status: 'In Progress',
-    owner: projectPayload.owner || 'Project Owner',
-    owner_name: projectPayload.owner || 'Project Owner',
-    ownerEmail: (projectPayload.ownerEmail || '').toLowerCase(),
-    jurisdiction: projectPayload.jurisdiction || 'United Kingdom - FCA',
-    description: projectPayload.description || 'Regulatory project created via Builder Dashboard.',
-    created_at: nowIso,
-    created: formattedToday,
-    creationDate: formattedToday,
-    updated_at: nowIso,
-    lastUpdated: 'Just now',
-  }, projectPayload);
-
-  let backendProject = null;
-  try {
-    backendProject = await apiCall('/projects', 'POST', projectPayload);
-  } catch (err) {
-    if (!isConnectionFailure(err)) {
-      throw err;
-    }
-    console.info('[projectService] Backend offline, persisting project locally for user.');
-  }
-
-  const finalProject = backendProject ? normalizeProject(backendProject, projectPayload) : normProject;
+  const backendProject = await apiCall('/projects', 'POST', projectPayload);
+  const finalProject = normalizeProject(backendProject, projectPayload);
   saveUserProject(finalProject);
 
   if (recordAdminAuditLog) {
@@ -384,17 +307,12 @@ export async function createProject(projectPayload) {
 }
 
 /**
- * Updates an existing project in PostgreSQL with dual-layer persistent storage.
+ * Updates an existing project in PostgreSQL backend.
+ * Throws backend errors without masking failures with local success.
  */
 export async function updateProject(projectId, updatePayload) {
-  let backendRes = null;
-  try {
-    backendRes = await apiCall(`/projects/${projectId}`, 'PATCH', updatePayload);
-  } catch (err) {
-    console.info('[projectService] Backend updateProject API offline or failed, persisting locally:', err.message);
-  }
+  const backendRes = await apiCall(`/projects/${projectId}`, 'PATCH', updatePayload);
 
-  // Update in local vault
   try {
     const all = getAllStoredProjects();
     const pidStr = String(projectId);
@@ -488,24 +406,20 @@ export async function deleteProject(projectId) {
 
 /**
  * Updates project lifecycle status: PATCH /admin/projects/{projectId}/status (DEF-38)
- * Gracefully synchronizes across live backend and user vault, and records platform audit log.
+ * Propagates backend errors instead of simulating local success.
  */
 export async function updateProjectStatus(projectId, status) {
   const normStatus = String(status).toUpperCase();
 
   try {
-    await apiCall(`/admin/projects/${projectId}/status`, 'PATCH', { 
+    await apiCall(`/admin/projects/${projectId}/status`, 'PATCH', {
       status: normStatus,
       reason: 'Administrative oversight action',
     });
   } catch (e1) {
-    try {
-      await apiCall(`/projects/${projectId}`, 'PATCH', {
-        status: normStatus === 'DISABLED' ? 'ARCHIVED' : normStatus,
-      });
-    } catch (e2) {
-      console.info('[projectService] Backend project update unavailable or offline. Updating local storage.');
-    }
+    await apiCall(`/projects/${projectId}`, 'PATCH', {
+      status: normStatus === 'DISABLED' ? 'ARCHIVED' : normStatus,
+    });
   }
 
   updateStoredProjectStatus(projectId, normStatus);
@@ -794,10 +708,7 @@ export async function deleteProjectAttachment(projectId, attachmentId) {
   return { success: true, attachment_id: attachmentId, project_id: cleanId };
 }
 
-/**
- * Downloads a project attachment as an authenticated blob (DEF-FE-03)
- */
-export async function downloadProjectAttachment(projectId, attachmentId, filename = 'document.pdf') {
+async function fetchAttachmentBlob(projectId, attachmentId) {
   const cleanId = resolveProjectId(projectId);
   const token = getToken();
   const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
@@ -825,10 +736,28 @@ export async function downloadProjectAttachment(projectId, attachmentId, filenam
       const errData = await response.json();
       errMsg = errData.detail || errData.message || errMsg;
     } catch (_) {}
-    throw new Error(`Failed to download attachment: ${errMsg}`);
+    throw new Error(`Failed to fetch attachment: ${errMsg}`);
   }
 
-  const blob = await response.blob();
+  return await response.blob();
+}
+
+/**
+ * Opens a project PDF attachment in a new tab using an authenticated blob
+ */
+export async function openProjectAttachment(projectId, attachmentId) {
+  const rawBlob = await fetchAttachmentBlob(projectId, attachmentId);
+  const pdfBlob = rawBlob.type === 'application/pdf' ? rawBlob : new Blob([rawBlob], { type: 'application/pdf' });
+  const blobUrl = window.URL.createObjectURL(pdfBlob);
+  window.open(blobUrl, '_blank', 'noopener,noreferrer');
+  setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
+}
+
+/**
+ * Downloads a project attachment as an authenticated blob (DEF-FE-03)
+ */
+export async function downloadProjectAttachment(projectId, attachmentId, filename = 'document.pdf') {
+  const blob = await fetchAttachmentBlob(projectId, attachmentId);
   const blobUrl = window.URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = blobUrl;

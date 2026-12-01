@@ -165,6 +165,7 @@ export default function AiRagFindingsView({
   const handleCompareSubmit = async () => {
     if (isComparing) return;
     setIsComparing(true);
+    setCompareResult(null);
     try {
       const cmp = await compareAdvisorPositions({
         project_id: targetProjectId,
@@ -175,6 +176,8 @@ export default function AiRagFindingsView({
       setCompareResult(cmp);
     } catch (err) {
       console.warn('[AiRagFindingsView] Comparison error:', err);
+      setToastMessage({ type: 'error', text: `Comparison failed: ${err.message || 'RAG service unavailable'}` });
+      setTimeout(() => setToastMessage(null), 4000);
     } finally {
       setIsComparing(false);
     }

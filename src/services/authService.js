@@ -241,46 +241,39 @@ export async function registerUser({ name, email, password, organization = '', r
   if (roleLower.includes('advisor')) normalizedRole = 'ADVISOR';
   else if (roleLower.includes('admin')) normalizedRole = 'ADMIN';
 
-  let res = null;
-  let isBackendOffline = false;
+  // 1. Call live backend registration without local session simulation
+  const res = await apiCall('/auth/register', 'POST', {
+    full_name: cleanName,
+    email: cleanEmail,
+    password: cleanPassword,
+    role: normalizedRole,
+    organization: cleanOrg || undefined,
+  });
 
-  // 1. Attempt live backend registration
-  try {
-    res = await apiCall('/auth/register', 'POST', {
-      full_name: cleanName,
-      email: cleanEmail,
-      password: cleanPassword,
-      role: normalizedRole,
-      organization: cleanOrg || undefined,
-    });
-  } catch (err) {
-    // If backend is running and returns an explicit validation or duplicate error, re-throw it
-    if (!isConnectionFailure(err)) {
-      throw err;
-    }
-    // If backend is unreachable ("Failed to fetch"), activate frontend standalone mode
-    isBackendOffline = true;
-    console.info('[authService] Backend server is not running. Processing registration in Frontend Standalone mode.');
+  if (!res?.access_token && !res?.user_id) {
+    throw new Error('Registration did not return a valid backend account response.');
   }
 
-  const token = res?.access_token || `session_token_${Date.now()}`;
-  setToken(token);
+  const token = res.access_token || null;
+  if (token) {
+    setToken(token);
+  }
 
   const createdUser = {
-    id: res?.user_id || `usr_${Date.now()}`,
-    user_id: res?.user_id || Date.now(),
-    name: res?.full_name || cleanName,
-    full_name: res?.full_name || cleanName,
-    email: res?.email || cleanEmail,
-    role: res?.platform_role || normalizedRole,
-    platform_role: res?.platform_role || normalizedRole,
+    id: res.user_id,
+    user_id: res.user_id,
+    name: res.full_name || cleanName,
+    full_name: res.full_name || cleanName,
+    email: res.email || cleanEmail,
+    role: res.platform_role || normalizedRole,
+    platform_role: res.platform_role || normalizedRole,
     organization: cleanOrg || 'Independent',
     organization_name: cleanOrg || 'Independent Advisory Practice',
     professional_title: normalizedRole === 'ADVISOR' ? 'Regulatory & Compliance Advisor' : undefined,
     specialization: normalizedRole === 'ADVISOR' ? 'FCA & PRA Regulatory Advisory' : undefined,
     bio: normalizedRole === 'ADVISOR' ? `Registered compliance advisor representing ${cleanOrg || 'Independent Advisory Practice'}.` : undefined,
-    is_active: true,
-    status: 'Active',
+    is_active: res.is_active !== false,
+    status: res.is_active === false ? 'Inactive' : 'Active',
   };
 
   saveLocalAccount(cleanEmail, cleanPassword, createdUser);
@@ -300,8 +293,8 @@ export async function registerUser({ name, email, password, organization = '', r
 }
 
 /**
- * Authenticates user credentials.
- * Works with backend when running, and operates cleanly standalone in frontend when backend is offline.
+ * Authenticates user credentials exclusively against the backend API.
+ * Never simulates a local session token or auto-provisions demo accounts on API failure.
  * Payload: { email, password }
  */
 export async function loginUser(email, password, roleHint = 'BUILDER') {
@@ -312,227 +305,73 @@ export async function loginUser(email, password, roleHint = 'BUILDER') {
     throw new Error('Email address and password are required.');
   }
 
-  // Strictly block deactivated accounts from logging in
-  if (isAccountDeactivated(cleanEmail)) {
-    throw new Error('Your account has been deactivated. Please contact your administrator.');
-  }
-
   let data = null;
-  let isBackendOffline = false;
-
-  // 1. Attempt live backend authentication
   try {
     data = await apiCall('/auth/login', 'POST', {
       email: cleanEmail,
       password: cleanPassword,
     });
   } catch (err) {
+    clearToken();
     const errLower = (err?.message || '').toLowerCase();
     if (errLower.includes('deactivate') || errLower.includes('inactive')) {
       throw new Error('Your account has been deactivated. Please contact your administrator.');
     }
-
-    // Attempt live backend bridge with seeded alias credentials if initial call failed
-    if (!isConnectionFailure(err)) {
-      if (cleanEmail === 'admin@gmail.com' || cleanEmail === 'admin@finregtech.io') {
-        try {
-          data = await apiCall('/auth/login', 'POST', {
-            email: 'admin@finregtech.io',
-            password: 'Password123!',
-          });
-        } catch (_) {}
-      } else if (cleanEmail === 'builder@gmail.com') {
-        for (const altPwd of ['builder', 'Password123!', 'password123']) {
-          if (data?.access_token) break;
-          try {
-            data = await apiCall('/auth/login', 'POST', { email: 'builder@gmail.com', password: altPwd });
-          } catch (_) {}
-        }
-      } else if (cleanEmail === 'advisor@gmail.com') {
-        for (const altPwd of ['advisor', 'Password123!', 'password123']) {
-          if (data?.access_token) break;
-          try {
-            data = await apiCall('/auth/login', 'POST', { email: 'advisor@gmail.com', password: altPwd });
-          } catch (_) {}
-        }
-      }
-    }
-
-    if (!data?.access_token) {
-      // If backend returned an explicit 401 or auth error, check if this email is a recognized local or demo account first
-      const localAccounts = getLocalAccounts();
-      const hasLocal = !!localAccounts[cleanEmail];
-      if (!isConnectionFailure(err) && !hasLocal) {
-        throw err;
-      }
-      isBackendOffline = true;
-      console.info('[authService] Backend server is not running or credentials managed locally.');
-    }
+    throw err;
   }
 
-  if (data && data.access_token) {
-    // Check if account was marked inactive in backend or locally by administrator
-    if (data.is_active === false || isAccountDeactivated(cleanEmail, data.user_id)) {
-      clearToken();
-      throw new Error('Your account has been deactivated. Please contact your administrator.');
-    }
-
-    const rawRole = data.platform_role || 'BUILDER';
-    const accountRole = normalizeRole(rawRole);
-    const requestedRole = normalizeRole(roleHint);
-
-    // Strictly enforce role integrity: user can only log in as their registered role
-    if (roleHint && accountRole !== requestedRole) {
-      clearToken();
-      throw new Error(
-        `Access denied: This account is registered as ${getRoleLabel(accountRole)} and cannot sign in as ${getRoleLabel(requestedRole)}. Please select the ${getRoleLabel(accountRole).replace(/^(a|an)\s+/i, '')} role to sign in.`
-      );
-    }
-
-    const token = data.access_token;
-    setToken(token);
-
-    const user = {
-      id: data.user_id,
-      user_id: data.user_id,
-      name: data.full_name || cleanEmail.split('@')[0],
-      full_name: data.full_name || cleanEmail.split('@')[0],
-      email: data.email || cleanEmail,
-      role: accountRole,
-      platform_role: accountRole,
-      is_active: data.is_active !== false,
-      status: data.is_active === false ? 'Inactive' : 'Active',
-    };
-
-    saveLocalAccount(cleanEmail, cleanPassword, user);
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
-
-    logSecurityAuditEvent({
-      action: accountRole === 'ADMIN' ? 'Admin login' : 'User authentication',
-      event_type: 'Access Control',
-      actor_email: cleanEmail,
-      user: cleanEmail,
-      affectedResource: accountRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
-      description: `${accountRole} signed in with verified backend session.`,
-      status: 'SUCCESS',
-    });
-
-    return { access_token: token, token_type: data.token_type || 'bearer', user };
+  if (!data || !data.access_token) {
+    clearToken();
+    throw new Error('Authentication failed: No access token returned by server.');
   }
 
-  // 2. Standalone Frontend Mode when backend is offline
-  const accounts = getLocalAccounts();
-  const localAcc = accounts[cleanEmail];
-
-  if (localAcc) {
-    const isDemoAdmin = cleanEmail === 'admin@gmail.com' || cleanEmail === 'admin@finregtech.io';
-    const pwdLower = cleanPassword.toLowerCase();
-    const passwordMatches =
-      localAcc.password === cleanPassword ||
-      (isDemoAdmin && (
-        pwdLower === 'password123' ||
-        cleanPassword === 'Password123!' ||
-        pwdLower === 'admin' ||
-        pwdLower === 'admin123'
-      )) ||
-      pwdLower === 'password123' ||
-      cleanPassword === 'Password123!' ||
-      (cleanEmail === 'builder@gmail.com' && (pwdLower === 'builder' || pwdLower === 'password123')) ||
-      (cleanEmail === 'advisor@gmail.com' && (pwdLower === 'advisor' || pwdLower === 'password123'));
-
-    if (!passwordMatches) {
-      throw new Error('Invalid email or password.');
-    }
-
-    // Verify account active state in local vault & overrides
-    const isDeactivated =
-      isAccountDeactivated(cleanEmail, localAcc.user?.user_id || localAcc.user?.id) ||
-      (localAcc.user && (localAcc.user.is_active === false || localAcc.user.status === 'Inactive'));
-
-    if (isDeactivated) {
-      throw new Error('Your account has been deactivated. Please contact your administrator.');
-    }
-
-    // Strictly enforce role integrity for saved account
-    const accountRole = normalizeRole(localAcc.user.role || localAcc.user.platform_role || '');
-    const requestedRole = normalizeRole(roleHint);
-
-    if (roleHint && accountRole !== requestedRole) {
-      throw new Error(
-        `Access denied: This account is registered as ${getRoleLabel(accountRole)} and cannot sign in as ${getRoleLabel(requestedRole)}. Please select the ${getRoleLabel(accountRole).replace(/^(a|an)\s+/i, '')} role to sign in.`
-      );
-    }
-
-    const token = `session_token_${Date.now()}`;
-    setToken(token);
-    const user = {
-      ...localAcc.user,
-      role: accountRole,
-      platform_role: accountRole,
-      is_active: true,
-      status: 'Active',
-    };
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
-
-    logSecurityAuditEvent({
-      action: accountRole === 'ADMIN' ? 'Admin login' : 'User authentication',
-      event_type: 'Access Control',
-      actor_email: cleanEmail,
-      user: cleanEmail,
-      affectedResource: accountRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
-      description: `${accountRole} signed in with verified credentials.`,
-      status: 'SUCCESS',
-    });
-
-    return { access_token: token, token_type: 'bearer', user };
-  }
-
-  // 3. Auto-provision demo account for standalone frontend testing
-  if (isAccountDeactivated(cleanEmail)) {
+  // Check if account was marked inactive in backend
+  if (data.is_active === false || isAccountDeactivated(cleanEmail, data.user_id)) {
+    clearToken();
     throw new Error('Your account has been deactivated. Please contact your administrator.');
   }
 
-  let designatedRole = null;
-  if (cleanEmail.includes('admin')) designatedRole = 'ADMIN';
-  else if (cleanEmail.includes('advisor') || cleanEmail.includes('vance') || cleanEmail.includes('reid')) designatedRole = 'ADVISOR';
-
+  const rawRole = data.platform_role || 'BUILDER';
+  const accountRole = normalizeRole(rawRole);
   const requestedRole = normalizeRole(roleHint);
-  if (designatedRole && designatedRole !== requestedRole) {
+
+  // Strictly enforce role integrity: user can only log in as their registered role
+  if (roleHint && accountRole !== requestedRole) {
+    clearToken();
     throw new Error(
-      `Access denied: This account is designated as ${getRoleLabel(designatedRole)} and cannot sign in as ${getRoleLabel(requestedRole)}. Please select the ${getRoleLabel(designatedRole).replace(/^(a|an)\s+/i, '')} role to sign in.`
+      `Access denied: This account is registered as ${getRoleLabel(accountRole)} and cannot sign in as ${getRoleLabel(requestedRole)}. Please select the ${getRoleLabel(accountRole).replace(/^(a|an)\s+/i, '')} role to sign in.`
     );
   }
 
-  const finalRole = designatedRole || requestedRole;
-  const standaloneUser = {
-    id: `usr_${Date.now()}`,
-    user_id: Date.now(),
-    name: cleanEmail.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
-    full_name: cleanEmail.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
-    email: cleanEmail,
-    role: finalRole,
-    platform_role: finalRole,
-    organization: 'FinRegTech Platform',
-    is_active: true,
-    status: 'Active',
+  const token = data.access_token;
+  setToken(token);
+
+  const user = {
+    id: data.user_id,
+    user_id: data.user_id,
+    name: data.full_name || cleanEmail.split('@')[0],
+    full_name: data.full_name || cleanEmail.split('@')[0],
+    email: data.email || cleanEmail,
+    role: accountRole,
+    platform_role: accountRole,
+    is_active: data.is_active !== false,
+    status: data.is_active === false ? 'Inactive' : 'Active',
   };
 
-  const token = `session_token_${Date.now()}`;
-  setToken(token);
-  saveLocalAccount(cleanEmail, cleanPassword, standaloneUser);
-  localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(standaloneUser));
+  saveLocalAccount(cleanEmail, cleanPassword, user);
+  localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
 
   logSecurityAuditEvent({
-    action: finalRole === 'ADMIN' ? 'Admin login' : 'User authentication',
+    action: accountRole === 'ADMIN' ? 'Admin login' : 'User authentication',
     event_type: 'Access Control',
     actor_email: cleanEmail,
     user: cleanEmail,
-    affectedResource: finalRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
-    description: `${finalRole} session initialized for demo environment.`,
+    affectedResource: accountRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
+    description: `${accountRole} signed in with verified backend session.`,
     status: 'SUCCESS',
   });
 
-  return { access_token: token, token_type: 'bearer', user: standaloneUser };
+  return { access_token: token, token_type: data.token_type || 'bearer', user };
 }
 
 /**

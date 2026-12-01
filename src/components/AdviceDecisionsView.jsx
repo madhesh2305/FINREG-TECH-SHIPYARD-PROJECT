@@ -6,7 +6,7 @@ export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
   const [selectedRecord, setSelectedRecord] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
 
-  const targetProjectId = activeProject?.id || activeProject?.project_id || 1;
+  const targetProjectId = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
 
   // Decision Records initialized to empty array (ready for live backend records)
   const [records, setRecords] = useState([]);
@@ -15,6 +15,10 @@ export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
   useEffect(() => {
     let isMounted = true;
     async function fetchDecisions() {
+      if (!targetProjectId) {
+        if (isMounted) setRecords([]);
+        return;
+      }
       try {
         const liveDecisions = await getProjectDecisions(targetProjectId);
         if (isMounted && Array.isArray(liveDecisions) && liveDecisions.length > 0) {

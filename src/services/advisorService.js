@@ -293,23 +293,21 @@ export function removeLocalAdvisorInvitation(advisorEmailOrId) {
 
 /**
  * Cancels an advisor invitation via DELETE /projects/{projectId}/advisor-invitations/{invitationId}
- * and purges local persistent assignments.
+ * Purges local cache only upon verified backend cancellation.
  */
 export async function cancelAdvisorInvitation(projectId, invitationId, advisorEmailOrId = null) {
   let remoteRes = null;
-  try {
-    if (projectId && invitationId) {
-      remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}`, 'DELETE');
-    }
-  } catch (err) {
-    try {
-      if (invitationId) {
-        remoteRes = await apiCall(`/advisor-invitations/${invitationId}`, 'DELETE');
-      }
-    } catch (_) {}
+  if (!projectId || !invitationId) {
+    throw new Error('Project ID and invitation ID are required to cancel an invitation.');
   }
 
-  // Purge from local persistent storage
+  try {
+    remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}`, 'DELETE');
+  } catch (err) {
+    remoteRes = await apiCall(`/advisor-invitations/${invitationId}`, 'DELETE');
+  }
+
+  // Purge from local persistent storage only after backend cancellation succeeds
   removeLocalAdvisorInvitation(advisorEmailOrId || invitationId);
 
   try {
@@ -329,7 +327,7 @@ export async function cancelAdvisorInvitation(projectId, invitationId, advisorEm
 
 /**
  * Sends an invitation via POST /projects/{projectId}/advisor-invitations
- * Persists locally and syncs with live PostgreSQL backend when available.
+ * Throws backend errors without simulating local success when the API rejects/fails.
  */
 export async function sendAdvisorInvitation(projectId, payload) {
   const email = (payload.advisor_email || payload.advisorEmail || payload.email || '').toLowerCase().trim();
@@ -349,25 +347,16 @@ export async function sendAdvisorInvitation(projectId, payload) {
     invitation_notes: notes || undefined,
   };
 
-  let remoteRes = null;
-  try {
-    remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations`, 'POST', backendPayload);
-  } catch (err) {
-    const errLower = (err?.message || '').toLowerCase();
-    const isConflict = errLower.includes('409') || errLower.includes('already exists') || errLower.includes('active invitation');
-    if (!isConflict && !errLower.includes('failed to fetch') && !errLower.includes('network') && !errLower.includes('404')) {
-      console.warn('[advisorService] sendAdvisorInvitation remote warning:', err.message);
-    }
-  }
+  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations`, 'POST', backendPayload);
 
-  const bName = payload.builder_name || payload.inviting_user || 'Jun Developer';
+  const bName = payload.builder_name || payload.inviting_user || 'Project Owner';
   const bEmail = payload.builder_email || payload.inviting_email || 'builder@gmail.com';
   const bOrg = payload.builder_organization || payload.organization || 'FinRegTech ShipYard';
   const bRole = payload.builder_role || 'Builder / Project Owner';
 
-  // Always record invitation locally to guarantee immediate state update and persistence
+  // Sync invitation locally only upon verified HTTP 200/201 backend persistence
   const invitationRecord = {
-    invitation_id: remoteRes?.invitation_id || `inv_${Date.now()}`,
+    invitation_id: remoteRes?.invitation_id || remoteRes?.id,
     project_id: projectId,
     project_name: payload.project_name || `Project #${projectId}`,
     inviting_user: bName,
@@ -379,10 +368,10 @@ export async function sendAdvisorInvitation(projectId, payload) {
     advisor_email: email,
     advisor_name: payload.advisor_name || email.split('@')[0],
     access_level: accessLevel,
-    invitation_status: 'PENDING',
-    status: 'PENDING',
+    invitation_status: remoteRes?.invitation_status || remoteRes?.status || 'PENDING',
+    status: remoteRes?.status || remoteRes?.invitation_status || 'PENDING',
     invitation_notes: notes,
-    created_at: new Date().toISOString(),
+    created_at: remoteRes?.created_at || new Date().toISOString(),
   };
   saveLocalAdvisorInvitation(invitationRecord);
 
@@ -528,15 +517,10 @@ export async function getAdvisorInboxInvitations(advisorEmail = null) {
 
 /**
  * Accepts an advisor invitation: POST /projects/{projectId}/advisor-invitations/{invitationId}/accept
- * Updates invitation status in PostgreSQL backend and local storage, and grants project membership.
+ * Propagates backend errors rather than faking ACCEPTED state locally if the API fails.
  */
 export async function acceptAdvisorInvitation(projectId, invitationId) {
-  let remoteRes = null;
-  try {
-    remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}/accept`, 'POST');
-  } catch (err) {
-    console.info('[advisorService] acceptAdvisorInvitation remote notice:', err.message);
-  }
+  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}/accept`, 'POST');
 
   const rawUser = typeof localStorage !== 'undefined' ? (localStorage.getItem('finreg_current_user') || localStorage.getItem('currentUser')) : null;
   const user = rawUser ? JSON.parse(rawUser) : null;

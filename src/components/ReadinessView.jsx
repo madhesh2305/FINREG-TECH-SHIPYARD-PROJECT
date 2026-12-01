@@ -4,10 +4,16 @@ import { getProjectReadiness } from '../services/projectService';
 
 export default function ReadinessView({ isDarkMode, onOpenRelatedItem, items = [], activeProject }) {
   const [readinessData, setReadinessData] = useState(null);
-  const targetProjectId = activeProject?.id || activeProject?.project_id || 1;
+  const targetProjectId = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
 
   useEffect(() => {
     let isMounted = true;
+    if (!targetProjectId) {
+      setReadinessData(null);
+      return () => {
+        isMounted = false;
+      };
+    }
     getProjectReadiness(targetProjectId)
       .then((data) => {
         if (isMounted && data) {
