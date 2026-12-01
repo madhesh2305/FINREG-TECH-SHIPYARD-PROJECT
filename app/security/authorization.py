@@ -34,11 +34,13 @@ class ProjectAccessGuard:
         current_user: User = Depends(get_current_user)
     ) -> ProjectMember:
         # Step 1: Project existence check (resolving ID or code)
-        if isinstance(projectId, int) or (isinstance(projectId, str) and str(projectId).isdigit()):
-            project = db.query(Project).filter(Project.project_id == int(projectId)).first()
+        if isinstance(projectId, int) or (isinstance(projectId, str) and str(projectId).strip().isdigit()):
+            project = db.query(Project).filter(Project.project_id == int(str(projectId).strip())).first()
         else:
-            project = db.query(Project).filter(Project.project_code == str(projectId)).first()
-            if not project and str(projectId).upper() in ("PRJ-001", "PRJ-1"):
+            from sqlalchemy import func
+            clean_code = str(projectId).strip()
+            project = db.query(Project).filter(func.upper(Project.project_code) == clean_code.upper()).first()
+            if not project and clean_code.upper() in ("PRJ-001", "PRJ-1"):
                 project = db.query(Project).filter((Project.project_id == 1) | (Project.project_code == "PRJ-ABC-001")).first()
 
         if not project:

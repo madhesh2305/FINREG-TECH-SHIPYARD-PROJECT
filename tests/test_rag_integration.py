@@ -14,25 +14,43 @@ Guarantees:
 8. Truthful error handling on RAG service failure/timeout (503).
 """
 
+import os
+from urllib.parse import unquote
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
+
+from app.core.config import settings
 
 
 # ==============================================================================
 # Scenario 1: Strict Database Isolation Guard
 # ==============================================================================
 def test_database_safety_guard(db: Session):
-    """Verify that tests execute strictly against the isolated test database."""
+    """Verify that tests execute strictly against the configured non-primary isolated test database."""
     result = db.execute(text("SELECT current_database();")).scalar()
-    assert result != "FinRegTech ShipYard", (
+    assert result is not None
+    assert result.strip().lower() != "finregtech shipyard", (
         "CRITICAL SAFETY VIOLATION: Test executed against primary database 'FinRegTech ShipYard'!"
     )
-    assert result == "finregtech_test", (
-        f"Expected isolated test database 'finregtech_test', but connected to '{result}'"
-    )
+
+    if settings.DATABASE_URL:
+        primary_db = unquote(make_url(settings.DATABASE_URL).database or "").strip()
+        if primary_db:
+            assert result != primary_db, (
+                f"CRITICAL SAFETY VIOLATION: Test database '{result}' matches primary DATABASE_URL!"
+            )
+
+    raw_test_url = os.getenv("TEST_DATABASE_URL") or settings.TEST_DATABASE_URL
+    expected_test_db = unquote(make_url(raw_test_url).database or "").strip() if raw_test_url else ""
+    if expected_test_db:
+        assert result == expected_test_db, (
+            f"Expected configured isolated test database '{expected_test_db}', but connected to '{result}'"
+        )
 
 
 # ==============================================================================

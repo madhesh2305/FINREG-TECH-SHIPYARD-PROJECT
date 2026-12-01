@@ -4,12 +4,14 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.project import Project, ProjectMember
 from app.models.regulatory import RegulatorySource, RegulatoryRequirement
 from app.models.advice import Advice
+from app.models.advisor import AdvisorProfile, AdvisorInvitation
 from app.models.ai import AIAnalysis, ConflictGap
 from app.services.audit_service import log_audit_event
 from app.schemas.ai import (
@@ -352,6 +354,7 @@ def rag_query_endpoint(
 
     target_pid = payload.resolved_project_id
     ctx = dict(payload.context) if payload.context else {}
+    include_public_corpus = bool(ctx.pop("include_public_corpus", False))
     if payload.filter_approved_only:
         ctx["filter_approved_only"] = True
 
@@ -360,7 +363,7 @@ def rag_query_endpoint(
         current_user=current_user,
         raw_project_id=target_pid,
         query_text=query_text,
-        tenant_only=bool(target_pid is not None),
+        tenant_only=bool(target_pid is not None and not include_public_corpus),
         requirement_ids=payload.requirement_ids,
         advisor_advice_ids=payload.advisor_advice_ids,
         context=ctx or None,
@@ -508,30 +511,73 @@ def _resolve_compare_advisor_record(
     db: Session,
     project: Optional[Project],
     raw_id: Optional[str],
-    default_payload: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Resolve advisor text strictly within the authorized project (blocking cross-project IDOR)."""
-    if not raw_id:
-        return default_payload
+    """Resolve and authorize a persisted advisor advice record strictly within the requested project."""
+    clean_id = str(raw_id).strip() if raw_id is not None else ""
+    if not clean_id:
+        raise ValidationError(
+            "Persisted advisor advice identifiers ('advisor_1_id' and 'advisor_2_id') are required for comparison."
+        )
+    if project is None:
+        raise ValidationError(
+            "An active authorized project is required when comparing persisted advisor advice records."
+        )
+
     from app.security.rag_gateway_guard import _parse_numeric_advice_id
-    parsed_id = _parse_numeric_advice_id(raw_id)
-    if parsed_id is not None and project is not None:
-        rec = db.query(Advice).filter(
-            Advice.advice_id == parsed_id,
-            Advice.project_id == project.project_id,
-        ).first()
-        if rec:
-            out = dict(default_payload)
-            out["advice_id"] = f"ADV-{rec.advice_id}"
-            out["advice_text"] = rec.advice_text or rec.recommendation or rec.title
-            out["source_reference"] = rec.title
-            return out
-        foreign = db.query(Advice).filter(Advice.advice_id == parsed_id).first()
-        if foreign or str(raw_id).strip().upper() not in ("ADV-101", "ADV-102"):
-            raise NotFoundError(f"Advice '{raw_id}' not found in project.")
-    elif str(raw_id).strip().upper() not in ("ADV-101", "ADV-102"):
+    parsed_id = _parse_numeric_advice_id(clean_id)
+    if parsed_id is None or parsed_id <= 0:
         raise NotFoundError(f"Advice '{raw_id}' not found in project.")
-    return default_payload
+
+    rec = db.query(Advice).filter(
+        Advice.advice_id == parsed_id,
+        Advice.project_id == project.project_id,
+    ).first()
+    if not rec:
+        raise NotFoundError(f"Advice '{raw_id}' not found in project.")
+
+    advisor_profile = db.query(AdvisorProfile).filter(
+        AdvisorProfile.advisor_profile_id == rec.advisor_profile_id
+    ).first()
+    if not advisor_profile:
+        raise ForbiddenError(f"Advisor profile for advice '{raw_id}' is unauthorized or unavailable.")
+
+    advisor_user = db.query(User).filter(User.user_id == advisor_profile.user_id).first()
+    if not advisor_user or not bool(getattr(advisor_user, "is_active", False)):
+        raise ForbiddenError(f"Advisor account for advice '{raw_id}' is inactive or unauthorized.")
+
+    advisor_membership = db.query(ProjectMember).filter(
+        ProjectMember.project_id == project.project_id,
+        ProjectMember.user_id == advisor_user.user_id,
+    ).first()
+    if not advisor_membership:
+        raise ForbiddenError(f"Advisor for advice '{raw_id}' is not an authorized member of this project.")
+    if str(advisor_membership.member_status or "").upper() != "ACTIVE":
+        raise ForbiddenError(f"Advisor access for advice '{raw_id}' has been revoked in this project.")
+
+    latest_inv = (
+        db.query(AdvisorInvitation)
+        .filter(
+            AdvisorInvitation.project_id == project.project_id,
+            func.lower(AdvisorInvitation.advisor_email) == (advisor_user.email or "").strip().lower(),
+        )
+        .order_by(AdvisorInvitation.invitation_id.desc())
+        .first()
+    )
+    if latest_inv is not None and str(latest_inv.invitation_status or "").upper() == "REVOKED":
+        raise ForbiddenError(f"Advisor invitation for advice '{raw_id}' has been revoked in this project.")
+
+    advice_text = (rec.advice_text or rec.recommendation or rec.title or "").strip()
+    if not advice_text:
+        raise ValidationError(f"Advice '{raw_id}' contains no advice text to compare.")
+
+    return {
+        "advice_id": f"ADV-{rec.advice_id}",
+        "advisor_name": advisor_user.full_name,
+        "firm": advisor_profile.organization_name,
+        "domain": advisor_profile.specialization,
+        "advice_text": advice_text,
+        "source_reference": rec.title,
+    }
 
 
 @router.post(
@@ -559,28 +605,17 @@ def rag_compare_endpoint(
     if payload.advisor_1:
         adv_1_dict = payload.advisor_1.model_dump()
     else:
-        default_1 = {
-            "advice_id": str(payload.advisor_1_id or "ADV-101"),
-            "advisor_name": "Eleanor Vance (Legal Partner)",
-            "firm": "Vance Legal LLP",
-            "domain": "Financial Crime Compliance",
-            "advice_text": "Customer due diligence must be completed in all circumstances prior to account activation under MLR 2017 Regulation 28(3). No exceptions permitted for commercial expediency or deferred onboarding.",
-            "source_reference": "MLR 2017 Regulation 28(3)",
-        }
-        adv_1_dict = _resolve_compare_advisor_record(db, project, payload.advisor_1_id, default_1)
+        adv_1_dict = _resolve_compare_advisor_record(db, project, payload.advisor_1_id)
 
     if payload.advisor_2:
         adv_2_dict = payload.advisor_2.model_dump()
     else:
-        default_2 = {
-            "advice_id": str(payload.advisor_2_id or "ADV-102"),
-            "advisor_name": "Marcus Reid (Senior FCC Advisor)",
-            "firm": "FCC Consulting Europe",
-            "domain": "AML / KYC Obligations",
-            "advice_text": "Verification may be completed during the establishment of a business relationship if necessary not to interrupt the normal conduct of business, provided that money laundering risk is low, under MLR 2017 Regulation 30(2).",
-            "source_reference": "MLR 2017 Regulation 30(2)",
-        }
-        adv_2_dict = _resolve_compare_advisor_record(db, project, payload.advisor_2_id, default_2)
+        adv_2_dict = _resolve_compare_advisor_record(db, project, payload.advisor_2_id)
+
+    id_1 = str(adv_1_dict.get("advice_id") or "").strip().upper()
+    id_2 = str(adv_2_dict.get("advice_id") or "").strip().upper()
+    if id_1 and id_2 and id_1 == id_2:
+        raise ValidationError("Select two distinct advisor advice records to compare.")
 
     ctx = dict(payload.context) if payload.context else {}
     if payload.topic:

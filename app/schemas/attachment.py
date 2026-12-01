@@ -1,5 +1,6 @@
 from datetime import datetime
-from pydantic import BaseModel, Field
+from typing import Optional
+from pydantic import BaseModel
 
 class AttachmentResponse(BaseModel):
     attachment_id: int
@@ -10,3 +11,8 @@ class AttachmentResponse(BaseModel):
     content_type: str
     category: str
     created_at: datetime
+    activation_state: Optional[str] = None
+    indexing_status: Optional[str] = None
+    chunk_count: int = 0
+    document_sha256: Optional[str] = None
+    visibility: Optional[str] = None

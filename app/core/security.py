@@ -75,23 +75,25 @@ def revoke_token(token: str, db: Session, user: Optional[Any] = None) -> None:
     exp_ts = payload.get("exp") if payload else None
     expires_at = datetime.fromtimestamp(exp_ts, timezone.utc) if exp_ts else None
 
-    # Idempotent lookup by token signature or jti (AUTH-04)
+    # Idempotent lookup by token signature or jti (AUTH-04), safe under concurrent logouts
     filters = [RevokedToken.token_signature == sig]
     if jti:
         filters.append(RevokedToken.jti == jti)
     existing = db.query(RevokedToken).filter(or_(*filters)).first()
     if not existing:
         try:
-            revoked_rec = RevokedToken(
-                jti=jti,
-                token_signature=sig,
-                revoked_at=datetime.now(timezone.utc),
-                expires_at=expires_at
-            )
-            db.add(revoked_rec)
-            db.flush()
+            with db.begin_nested():
+                revoked_rec = RevokedToken(
+                    jti=jti,
+                    token_signature=sig,
+                    revoked_at=datetime.now(timezone.utc),
+                    expires_at=expires_at
+                )
+                db.add(revoked_rec)
+                db.flush()
         except IntegrityError:
-            db.rollback()
+            # Concurrent logout already persisted this jti / token_signature inside savepoint; safe to proceed.
+            pass
 
     if user:
         log_audit_event(

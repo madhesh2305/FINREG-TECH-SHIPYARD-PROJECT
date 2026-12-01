@@ -232,21 +232,33 @@ class RAGServiceClient:
         document_sha256: str,
         filename: str,
         chunks: List[Dict[str, Any]],
+        category: Optional[str] = None,
+        project_jurisdiction: Optional[str] = None,
+        created_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         pid = str(project_id)
+        payload: Dict[str, Any] = {
+            "project_id": pid,
+            "document_id": str(document_id),
+            "document_owner_id": str(document_owner_id),
+            "owner_user_id": str(document_owner_id),
+            "actor_user_id": str(actor_user_id),
+            "visibility": visibility,
+            "fence_epoch": fence_epoch,
+            "document_sha256": document_sha256,
+            "filename": filename,
+            "replace_existing": True,
+            "chunks": chunks,
+        }
+        if category:
+            payload["category"] = category
+        if project_jurisdiction:
+            payload["project_jurisdiction"] = project_jurisdiction
+        if created_at:
+            payload["created_at"] = created_at
         return self._signed_post(
             "/internal/v1/tenant/documents/stage",
-            {
-                "project_id": pid,
-                "document_id": str(document_id),
-                "document_owner_id": str(document_owner_id),
-                "actor_user_id": str(actor_user_id),
-                "visibility": visibility,
-                "fence_epoch": fence_epoch,
-                "document_sha256": document_sha256,
-                "filename": filename,
-                "chunks": chunks,
-            },
+            payload,
             verified_user_id=actor_user_id,
             verified_project_id=pid,
             corpus_scope=CORPUS_PROJECT_TENANT_ONLY,
@@ -541,6 +553,9 @@ def format_rag_response_for_frontend(
             "validation_status": c.get("validation_status", "Approved for RAG Integration - Pending SME Validation"),
             "is_approved_for_rag": c.get("is_approved_for_rag", False),
             "formatted_citation": c.get("formatted_citation", ""),
+            "project_id": c.get("project_id"),
+            "document_id": c.get("document_id"),
+            "visibility": c.get("visibility"),
         })
 
     # Format provenance preserving both camelCase and snake_case
@@ -564,6 +579,9 @@ def format_rag_response_for_frontend(
             "validationStatus": vstatus,
             "validation_status": vstatus,
             "is_approved_for_rag": p.get("is_approved_for_rag", False),
+            "project_id": p.get("project_id"),
+            "document_id": p.get("document_id"),
+            "visibility": p.get("visibility"),
         })
 
     # Format conflicts from either comparison differences or conflict findings
@@ -676,7 +694,15 @@ def format_rag_response_for_frontend(
         formatted_evidence.append({
             "chunk_id": ev.get("chunk_id", ""),
             "content": ev.get("text", ""),
+            "text": ev.get("text", ""),
+            "regulation": ev.get("regulation", ""),
+            "section_article": ev.get("section_article", ""),
+            "title": ev.get("title", ""),
             "similarity_score": ev.get("similarity_score"),
+            "is_approved_for_rag": ev.get("is_approved_for_rag", False),
+            "project_id": ev.get("project_id"),
+            "document_id": ev.get("document_id"),
+            "visibility": ev.get("visibility"),
         })
 
     # Format UI-ready findings directly matching Harshini's AiRagFindingsView.jsx

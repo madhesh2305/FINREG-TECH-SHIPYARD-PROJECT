@@ -216,14 +216,26 @@ def compute_project_authz_state(
         .order_by(ProjectAttachment.attachment_id.asc())
         .all()
     )
+    active_member_ids = {
+        int(m.user_id)
+        for m in db.query(ProjectMember)
+        .filter(
+            ProjectMember.project_id == project_id,
+            ProjectMember.member_status == "ACTIVE",
+        )
+        .all()
+    }
     allowed_ids: List[str] = []
     for att in attachments:
         st = doc_state.get(int(att.attachment_id), "ACTIVE")
         if st in ("BLOCKED", "STAGING"):
             continue
         vis = derive_attachment_visibility(att)
-        if vis == "USER_PRIVATE" and int(att.uploaded_by) != int(actor_user_id):
-            continue
+        if vis == "USER_PRIVATE":
+            if int(att.uploaded_by) != int(actor_user_id):
+                continue
+            if int(att.uploaded_by) not in active_member_ids:
+                continue
         allowed_ids.append(str(att.attachment_id))
 
     if len(allowed_ids) > settings.RAG_MAX_PROJECT_AUTHZ_DOCS:
@@ -522,6 +534,13 @@ def reconcile_pending_rag_revocations(db: Session, rag_client: Any) -> Dict[str,
                 )
             elif action == "DELETE_DOC_VECTORS":
                 rag_client.revoke_tenant_document(
+                    project_id=pid,
+                    document_id=str(eid),
+                    actor_user_id=actor_id,
+                    fence_epoch=epoch,
+                )
+            elif action == "DEACTIVATE_DOC_VECTORS":
+                rag_client.deactivate_tenant_document(
                     project_id=pid,
                     document_id=str(eid),
                     actor_user_id=actor_id,

@@ -224,11 +224,12 @@ def list_user_projects(db: Session, user: User, status: Optional[str] = None, se
 from typing import List, Optional, Union
 
 def get_project_by_id(db: Session, project_id: Union[int, str]) -> Project:
-    if isinstance(project_id, int) or (isinstance(project_id, str) and str(project_id).isdigit()):
-        project = db.query(Project).filter(Project.project_id == int(project_id)).first()
+    if isinstance(project_id, int) or (isinstance(project_id, str) and str(project_id).strip().isdigit()):
+        project = db.query(Project).filter(Project.project_id == int(str(project_id).strip())).first()
     else:
-        project = db.query(Project).filter(Project.project_code == str(project_id)).first()
-        if not project and str(project_id).upper() in ("PRJ-001", "PRJ-1"):
+        clean_code = str(project_id).strip()
+        project = db.query(Project).filter(func.upper(Project.project_code) == clean_code.upper()).first()
+        if not project and clean_code.upper() in ("PRJ-001", "PRJ-1"):
             project = db.query(Project).filter((Project.project_id == 1) | (Project.project_code == "PRJ-ABC-001")).first()
     if not project:
         raise NotFoundError(f"Project '{project_id}' not found")

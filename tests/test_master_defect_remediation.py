@@ -20,7 +20,8 @@ from app.services.rate_limit_service import reset_rate_limiter
 
 def test_def01_advisor_empty_project_assignments_by_default(client: TestClient, db: Session, builder_auth_headers: dict):
     """DEF-01: Newly registered Advisor has zero project assignments until explicitly assigned."""
-    unique_email = f"adv_{uuid.uuid4().hex[:8]}@advisoryfirm.co.uk"
+    uid = uuid.uuid4().hex[:8]
+    unique_email = f"adv_{uid}@advisoryfirm.co.uk"
     reg_resp = client.post("/api/v1/auth/register", json={
         "email": unique_email,
         "password": "Password123!",
@@ -37,26 +38,41 @@ def test_def01_advisor_empty_project_assignments_by_default(client: TestClient, 
     assert list_resp.status_code == 200
     assert list_resp.json() == []
 
-    # Builder invites advisor to Project 1
-    proj1 = db.query(Project).filter(Project.project_id == 1).first()
-    if proj1:
-        inv_resp = client.post(f"/api/v1/projects/{proj1.project_id}/advisor-invitations", headers=builder_auth_headers, json={
+    # Create an isolated project for this test instead of mutating shared Project 1
+    proj_resp = client.post(
+        "/api/v1/projects",
+        headers=builder_auth_headers,
+        json={
+            "project_name": f"DEF-01 Isolated Project {uid}",
+            "project_code": f"PRJ-DEF01-{uid.upper()}",
+            "description": "Isolated project fixture for DEF-01",
+            "jurisdiction": "UK",
+            "regulatory_scope": "AML",
+        },
+    )
+    assert proj_resp.status_code == 201, proj_resp.text
+    isolated_pid = proj_resp.json()["project_id"]
+
+    try:
+        inv_resp = client.post(f"/api/v1/projects/{isolated_pid}/advisor-invitations", headers=builder_auth_headers, json={
             "advisor_email": unique_email,
             "access_level": "REGULATORY",
             "expiry_days": 14
         })
-        assert inv_resp.status_code == 201
+        assert inv_resp.status_code == 201, inv_resp.text
         inv_id = inv_resp.json()["invitation_id"]
 
         # Advisor accepts invitation
-        accept_resp = client.post(f"/api/v1/projects/{proj1.project_id}/advisor-invitations/{inv_id}/accept", headers=adv_headers)
-        assert accept_resp.status_code == 200
+        accept_resp = client.post(f"/api/v1/projects/{isolated_pid}/advisor-invitations/{inv_id}/accept", headers=adv_headers)
+        assert accept_resp.status_code == 200, accept_resp.text
 
-        # Now advisor sees exactly Project 1
+        # Now advisor sees the isolated project
         list_resp2 = client.get("/api/v1/projects", headers=adv_headers)
         assert list_resp2.status_code == 200
         p_ids = [p["project_id"] for p in list_resp2.json()]
-        assert proj1.project_id in p_ids
+        assert isolated_pid in p_ids
+    finally:
+        client.delete(f"/api/v1/projects/{isolated_pid}", headers=builder_auth_headers)
 
 def test_def02_advisor_login_clean_tokens_and_roles(client: TestClient):
     """DEF-02: Advisor login succeeds with valid token, proper role and zero popup error triggers."""

@@ -125,11 +125,11 @@ from typing import List, Union
     response_model=List[AdvisorInvitationResponse],
     status_code=status.HTTP_200_OK,
     summary="List Project Advisor Invitations",
-    description="Lists all advisor invitations issued for this project. Caller must be an active project member."
+    description="Lists all advisor invitations issued for this project. Restricted to project OWNER (Builder)."
 )
 def get_project_invitations(
     projectId: Union[int, str],
-    membership: ProjectMember = Depends(require_project_member),
+    membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
     return list_advisor_invitations(db=db, project_id=membership.project_id)
@@ -251,13 +251,8 @@ def accept_invitation(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    p_id = int(projectId) if str(projectId).isdigit() else None
-    if not p_id:
-        from app.models.project import Project
-        p = db.query(Project).filter(Project.project_code == str(projectId)).first()
-        if not p:
-            raise NotFoundError(f"Project '{projectId}' not found")
-        p_id = p.project_id
+    from app.services.project_service import get_project_by_id
+    p_id = get_project_by_id(db=db, project_id=projectId).project_id
     return accept_advisor_invitation(db=db, project_id=p_id, invitation_id=invitationId, actor=current_user)
 
 @router.post(

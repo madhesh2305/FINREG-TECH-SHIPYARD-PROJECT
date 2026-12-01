@@ -23,14 +23,29 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
-    CORS_ORIGINS: List[str] = [
+    CORS_ORIGINS: Union[List[str], str] = [
+        "https://shipyard.cyveraid.com",
         "http://localhost:5173",
         "http://localhost:5174",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",
-        "http://127.0.0.1:3000"
+        "http://127.0.0.1:3000",
     ]
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v: Union[List[str], str]) -> List[str]:
+        if isinstance(v, str):
+            raw = v.strip()
+            if raw.startswith("["):
+                import json
+                parsed = json.loads(raw)
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+        return []
 
     # AI/RAG Microservice Integration & Internal Service Security
     RAG_SERVICE_URL: str = "http://127.0.0.1:8001"
@@ -70,9 +85,9 @@ class Settings(BaseSettings):
         if len(secret) < 32:
             raise ValueError("RAG_INTERNAL_SERVICE_SECRET must be at least 32 characters.")
         env = str(info.data.get("ENVIRONMENT", "development")).strip().lower()
-        if env == "production" and secret == _DEV_ONLY_RAG_INTERNAL_SECRET:
+        if env in ("production", "staging") and secret == _DEV_ONLY_RAG_INTERNAL_SECRET:
             raise ValueError(
-                "Production requires explicit RAG_INTERNAL_SERVICE_SECRET (dev default rejected)."
+                f"{env.capitalize()} requires explicit RAG_INTERNAL_SERVICE_SECRET (dev default rejected)."
             )
         return secret
 
