@@ -783,26 +783,29 @@ cd "D:\vishal-backend"
 ---
 
 ### Service Verification & Operational Health Probe
-An automated PowerShell health probe script is provided at `scripts/verify_services.ps1` to verify all three services simultaneously before running integration tests or UAT:
+Two automated PowerShell verification scripts are provided:
+- **`scripts/verify_environment.ps1`**: Verifies project-owned Python 3.12 `.venv`, `openpyxl` declaration & import, embedding runtime (`sentence-transformers` or policy-compliant Microsoft-signed `onnxruntime` fallback), canonical `step6/chroma_db` existence, `canonical_regulatory_records` 25-vector count & approval metadata, and Uvicorn readiness (`/health`, `/api/v1/health`).
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\verify_environment.ps1
+```
+- **`scripts/verify_services.ps1`**: Verifies live multi-tier connectivity across all three services (RAG 8001, Backend 8000, Frontend 5173):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\verify_services.ps1
 ```
-The script validates:
-1. **AI/RAG Microservice (Port 8001)**: Probes `/health` and `/api/v1/health` for dynamic status (`ok`), pipeline readiness (`rag_pipeline_initialized: true`), and vector connectivity (`chromadb_status: connected`).
-2. **Main Backend Gateway (Port 8000)**: Probes `/api/v1/rag/health` for gateway readiness (`healthy`) and RAG bridge status (`connected`).
-3. **Builder Frontend (Port 5173)**: Probes HTTP listener on port 5173 for UI availability.
+For full Windows Python 3.12 setup instructions and Windows Application Control (Smart App Control / WDAC / AppLocker) diagnosis & administrator approval procedures, see [`WINDOWS_SETUP_GUIDE.md`](WINDOWS_SETUP_GUIDE.md).
 
 ---
 
 ### Automated Test Execution & Results
 
-#### Full AI/RAG Regression Suite (894 tests):
+#### Full AI/RAG Regression Suite (900 tests):
 ```powershell
 cd "D:\FInregTech Shipyard\abc-shield-ai"
 & ".\.venv\Scripts\pytest.exe" tests -q
 ```
-**Result:** `894 passed in 121.30s` (100% pass rate).
-Includes new UAT regression suite: `tests/test_uat_rag01_service_reliability.py` (7 tests verifying dynamic health reporting, degraded states, model warm-up, and candidate approval integrity).
+Includes:
+- `tests/test_uat_rag01_service_reliability.py` (7 tests verifying dynamic health reporting, degraded states, model warm-up, and candidate approval integrity).
+- `tests/test_windows_deps_and_seeding.py` (6 tests verifying Python 3.12, `openpyxl==3.1.5` declaration/import, canonical 25-vector seeding, fresh-process DB reopen, ONNX parity fallback, and fail-closed readiness).
 
 #### Main Backend Integration Test Suite (24 tests):
 ```powershell

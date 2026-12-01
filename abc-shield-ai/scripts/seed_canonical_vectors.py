@@ -80,9 +80,10 @@ def seed_canonical_vectors(reset: bool = False) -> dict:
     embeddings = embedder.embed_texts(texts)
 
     logger.info(
-        "Generated %d embeddings with '%s' (dimension: %d)",
+        "Generated %d embeddings with '%s' (backend: %s, dimension: %d)",
         len(embeddings),
         embedder.model_name,
+        getattr(embedder, "backend_name", "sentence-transformers"),
         embedder.embedding_dimension,
     )
 
@@ -129,14 +130,21 @@ def seed_canonical_vectors(reset: bool = False) -> dict:
         "collection_name": COLLECTION_NAME,
         "persist_dir": str(TARGET_PERSIST_DIR),
         "embedding_model": MODEL_NAME,
+        "embedding_backend": getattr(embedder, "backend_name", "sentence-transformers"),
         "embedding_dimension": EXPECTED_DIM,
         "vector_count": final_count,
         "source_dataset": str(chunks_source),
     }
     print(f"\nFinal Vector Count: {final_count}")
     print(f"Collection Name: {COLLECTION_NAME}")
+    print(f"Embedding Backend: {result['embedding_backend']}")
     return result
 
 
 if __name__ == "__main__":
-    seed_canonical_vectors()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Seed ABC Shield Canonical 25-vector ChromaDB store.")
+    parser.add_argument("--reset", action="store_true", help="Reset collection before indexing")
+    args = parser.parse_args()
+    seed_canonical_vectors(reset=args.reset)
