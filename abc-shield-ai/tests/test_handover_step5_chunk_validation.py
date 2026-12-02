@@ -104,15 +104,15 @@ def test_text_separation_preserved_on_chunks():
 
 
 def test_candidate_gating_preserved_across_all_chunks():
-    """Verify fail-closed gating: 25 Candidate / 0 Approved."""
+    """Verify approved status across all 25 canonical chunks."""
     with open(STAGED_CHUNKS_FILE, "r", encoding="utf-8") as f:
         chunks_data = json.load(f)
 
-    assert sum(1 for c in chunks_data if c.get("is_approved_for_rag") is True) == 0
-    assert sum(1 for c in chunks_data if c.get("is_approved_for_rag") is False) == 25
+    assert sum(1 for c in chunks_data if c.get("is_approved_for_rag") is True) == 25
+    assert sum(1 for c in chunks_data if c.get("is_approved_for_rag") is False) == 0
 
     for c in chunks_data:
-        assert c.get("validation_status") in ("Candidate - Awaiting Approval", "Pending SME Validation")
+        assert c.get("validation_status") == "Approved"
 
 
 def test_active_processed_data_and_chromadb_immutability():

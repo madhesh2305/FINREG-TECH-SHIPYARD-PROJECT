@@ -101,24 +101,21 @@ def test_step6_grounded_query_smoke(client):
         "legislation.gov.uk" in (citation.get("official_source") or "")
         for citation in data["citations"]
     )
-    assert data["metadata"]["has_candidate_evidence"] is True
+    assert data["metadata"]["has_candidate_evidence"] is False
 
-    # Candidate evidence must remain pending SME validation.
+    # Canonical evidence must carry confirmed SME approval metadata.
     assert all(
-        citation["validation_status"] in (
-            "Approved for RAG Integration - Pending SME Validation",
-            "Pending SME Validation",
-        )
+        citation["validation_status"] == "Approved"
         for citation in data["citations"]
     )
     assert all(
-        citation["is_approved_for_rag"] is False
+        citation["is_approved_for_rag"] is True
         for citation in data["citations"]
     )
 
 
 def test_step6_approved_only_fail_closed_smoke(client):
-    """Verify fail-closed handling when only approved evidence is allowed."""
+    """Verify approved-only filter serves approved canonical evidence and blocks unapproved legacy/synthetic records."""
     res = client.post(
         "/api/v1/query",
         json={
@@ -130,11 +127,12 @@ def test_step6_approved_only_fail_closed_smoke(client):
     assert res.status_code == 200
     data = res.json()
 
-    assert data["status"] == "UNAPPROVED_EVIDENCE"
-    assert data["grounded"] is False
-    assert len(data["citations"]) == 0
-    assert len(data["retrieved_evidence"]) == 0
-    assert data["metadata"]["requires_human_review"] is True
+    assert data["status"] == "GROUNDED"
+    assert data["grounded"] is True
+    assert len(data["citations"]) > 0
+    assert all(c["is_approved_for_rag"] is True for c in data["citations"])
+    assert len(data["retrieved_evidence"]) > 0
+    assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
 
 
 def test_step6_out_of_scope_smoke(client):

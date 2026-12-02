@@ -72,8 +72,8 @@ def test_canonical_source_discovery_and_25_chunks_validation():
     chunks = [RegulatoryChunk(**item) for item in raw_items]
     assert {c.source_id for c in chunks} == EXPECTED_SOURCE_IDS
     for chunk in chunks:
-        assert chunk.is_approved_for_rag is False
-        assert chunk.validation_status == "Approved for RAG Integration - Pending SME Validation"
+        assert chunk.is_approved_for_rag is True
+        assert chunk.validation_status == "Approved"
 
 
 # ---------------------------------------------------------------------------
@@ -102,8 +102,8 @@ def test_canonical_seeding_and_fresh_process_reopen(tmp_path, monkeypatch):
         "out = {"
         "'count': len(d['ids']), "
         "'sources': sorted({m['source_id'] for m in d['metadatas']}), "
-        "'all_unapproved': all(m['is_approved_for_rag'] is False for m in d['metadatas']), "
-        "'all_pending': all(m['validation_status'] == 'Approved for RAG Integration - Pending SME Validation' for m in d['metadatas']), "
+        "'all_approved': all(m['is_approved_for_rag'] is True for m in d['metadatas']), "
+        "'all_approved_status': all(m['validation_status'] == 'Approved' for m in d['metadatas']), "
         "'dims': sorted({len(e) for e in d['embeddings']}), "
         "'all_finite': all(all(math.isfinite(float(x)) for x in e) for e in d['embeddings'])"
         "}; "
@@ -118,8 +118,8 @@ def test_canonical_seeding_and_fresh_process_reopen(tmp_path, monkeypatch):
     verified = json.loads(proc.stdout.strip())
     assert verified["count"] == 25
     assert set(verified["sources"]) == EXPECTED_SOURCE_IDS
-    assert verified["all_unapproved"] is True
-    assert verified["all_pending"] is True
+    assert verified["all_approved"] is True
+    assert verified["all_approved_status"] is True
     assert verified["dims"] == [384]
     assert verified["all_finite"] is True
 

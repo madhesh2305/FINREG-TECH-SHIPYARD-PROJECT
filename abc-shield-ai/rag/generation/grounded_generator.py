@@ -103,6 +103,7 @@ class GroundedGenerator:
         filter_approved_only: bool = False,
         evidence_chunks: Optional[List[RetrievalResult]] = None,
         project_id: Optional[str] = None,
+        tenant_only: bool = False,
     ) -> GroundedResponse:
         """Execute grounded generation for a natural-language regulatory query.
 
@@ -113,6 +114,7 @@ class GroundedGenerator:
             filter_approved_only: If True, only queries approved authoritative records.
             evidence_chunks: Optional pre-retrieved evidence chunks to avoid duplicate retrieval.
             project_id: Optional project or tenant identifier for isolation.
+            tenant_only: If True when project_id is supplied, exclude shared canonical records.
 
         Returns:
             GroundedResponse with structured fields and safety warnings.
@@ -137,6 +139,7 @@ class GroundedGenerator:
                 jurisdiction=jurisdiction,
                 filter_approved_only=filter_approved_only,
                 project_id=project_id,
+                tenant_only=tenant_only,
             )
 
         # 2. Safety Rule: Handle empty retrieval WITHOUT calling the LLM
@@ -203,8 +206,8 @@ class GroundedGenerator:
                 retrieved_chunk_ids=[c.chunk_id for c in evidence_chunks],
                 retrieved_record_ids=list(dict.fromkeys(c.record_id for c in evidence_chunks)),
                 relevant_evidence_count=len(evidence_chunks),
-                approved_evidence_count=0,
-                has_candidate_evidence=True,
+                approved_evidence_count=sum(1 for c in evidence_chunks if c.is_approved_for_rag),
+                has_candidate_evidence=any(not c.is_approved_for_rag for c in evidence_chunks),
                 requires_human_review=True,
                 coverage_nature="CORPUS_COVERAGE_LIMITATION",
                 recommended_next_action=f"Obtain and verify the official member-state transposition source for {unsupported_jur}.",
@@ -334,6 +337,7 @@ class GroundedGenerator:
         request_id: Optional[str] = None,
         project_id: Optional[str] = None,
         evidence_chunks: Optional[List[RetrievalResult]] = None,
+        tenant_only: bool = False,
     ):
         """Execute grounded generation and assemble the unified Task 9 StructuredAIResponse contract.
 
@@ -343,7 +347,7 @@ class GroundedGenerator:
 
         clean_query = query.strip()
         if not clean_query:
-            resp = self.generate_response(query=query, project_id=project_id)
+            resp = self.generate_response(query=query, project_id=project_id, tenant_only=tenant_only)
             return StructuredResponseBuilder.build(
                 grounded_response=resp,
                 retrieved_chunks=[],
@@ -358,6 +362,7 @@ class GroundedGenerator:
                 jurisdiction=jurisdiction,
                 filter_approved_only=filter_approved_only,
                 project_id=project_id,
+                tenant_only=tenant_only,
             )
 
         # Generate response using retrieved chunks
@@ -368,6 +373,7 @@ class GroundedGenerator:
             filter_approved_only=filter_approved_only,
             evidence_chunks=evidence_chunks,
             project_id=project_id,
+            tenant_only=tenant_only,
         )
 
         # Assemble unified machine-readable response

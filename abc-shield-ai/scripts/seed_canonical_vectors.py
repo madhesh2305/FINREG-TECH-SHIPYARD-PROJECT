@@ -60,14 +60,13 @@ def seed_canonical_vectors(reset: bool = False) -> dict:
     if len(raw_items) != EXPECTED_COUNT:
         raise ValueError(f"Expected exactly {EXPECTED_COUNT} canonical chunks, found {len(raw_items)}")
 
-    # Ensure Option A governance in memory if loaded from unadapted fallback
     chunks = []
     for item in raw_items:
         chunk = RegulatoryChunk(**item)
-        # Verify regulatory integrity invariants
-        assert chunk.is_approved_for_rag is False, f"Chunk {chunk.chunk_id} must have is_approved_for_rag=False"
-        assert chunk.validation_status == "Approved for RAG Integration - Pending SME Validation", (
-            f"Chunk {chunk.chunk_id} validation_status must be 'Approved for RAG Integration - Pending SME Validation', "
+        # Verify regulatory integrity invariants for the 25 manager-approved canonical records
+        assert chunk.is_approved_for_rag is True, f"Chunk {chunk.chunk_id} must have is_approved_for_rag=True"
+        assert chunk.validation_status == "Approved", (
+            f"Chunk {chunk.chunk_id} validation_status must be 'Approved', "
             f"found '{chunk.validation_status}'"
         )
         chunks.append(chunk)

@@ -115,15 +115,15 @@ def test_rag_analyze_tenant_isolation(client):
 
 
 def test_rag_analyze_unapproved_status_preserved(client):
-    """Verify candidate records are not falsely represented as approved."""
+    """Verify canonical approved metadata and human-review conflict flagging on /api/v1/rag/analyze."""
     payload = {
         "query": "What are adequate procedures to prevent bribery?",
     }
     response = client.post("/api/v1/rag/analyze", json=payload)
     assert response.status_code == 200
     data = response.json()
-    assert data["metadata"]["approved_evidence_count"] == 0
-    assert data["metadata"]["has_candidate_evidence"] is True
+    assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
+    assert data["metadata"]["has_candidate_evidence"] is False
     assert data["metadata"]["requires_human_review"] is True
 
 

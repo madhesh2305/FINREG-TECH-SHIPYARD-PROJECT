@@ -216,10 +216,10 @@ def test_representative_queries_uk_and_eu():
 # ---------------------------------------------------------------------------
 
 def test_fail_closed_candidate_gating_block(staged_db_data):
-    """Verify that all 25 records remain candidates and 0 results on approved-only filter."""
+    """Verify all 25 canonical records are approved and retrievable under filter_approved_only=True."""
     metadatas = staged_db_data["metadatas"]
-    assert sum(1 for m in metadatas if m.get("is_approved_for_rag") is True) == 0
-    assert sum(1 for m in metadatas if m.get("is_approved_for_rag") is False) == 25
+    assert sum(1 for m in metadatas if m.get("is_approved_for_rag") is True) == 25
+    assert sum(1 for m in metadatas if m.get("is_approved_for_rag") is False) == 0
 
     store = ChromaVectorStore(
         persist_dir=STAGING_CHROMA_DIR,
@@ -227,7 +227,8 @@ def test_fail_closed_candidate_gating_block(staged_db_data):
     )
     retriever = RegulatoryRetriever(vector_store=store)
     approved_results = retriever.retrieve("bribery offence", top_k=5, filter_approved_only=True)
-    assert len(approved_results) == 0
+    assert len(approved_results) > 0
+    assert all(r.is_approved_for_rag is True for r in approved_results)
 
 
 # ---------------------------------------------------------------------------

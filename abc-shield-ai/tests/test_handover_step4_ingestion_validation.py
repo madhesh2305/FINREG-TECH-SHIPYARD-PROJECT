@@ -77,26 +77,26 @@ def test_structured_summary_and_exact_extract_separation():
 
 
 def test_candidate_gating_across_all_25_staged_records():
-    """Verify all 25 staged records have is_approved_for_rag == False."""
+    """Verify all 25 staged canonical records carry confirmed SME Approval (20 October 2026)."""
     with open(STAGED_RECORDS_FILE, "r", encoding="utf-8") as f:
         records_data = json.load(f)
 
-    assert sum(1 for r in records_data if r.get("is_approved_for_rag") is True) == 0
-    assert sum(1 for r in records_data if r.get("is_approved_for_rag") is False) == 25
+    assert sum(1 for r in records_data if r.get("is_approved_for_rag") is True) == 25
+    assert sum(1 for r in records_data if r.get("is_approved_for_rag") is False) == 0
 
     for r in records_data:
-        assert r.get("validation_status") in ("Candidate - Awaiting Approval", "Pending SME Validation")
+        assert r.get("validation_status") == "Approved"
 
 
 def test_staged_validation_report_has_zero_critical_errors():
-    """Verify staged validation report contains 0 critical errors and 0 issues."""
+    """Verify staged validation report contains 0 critical errors and 25 approved records."""
     with open(STAGED_VAL_REPORT_FILE, "r", encoding="utf-8") as f:
         val_data = json.load(f)
 
     assert val_data["total_records"] == 25
     assert val_data["valid_records_count"] == 25
-    assert val_data["candidate_records_count"] == 25
-    assert val_data["approved_records_count"] == 0
+    assert val_data["candidate_records_count"] == 0
+    assert val_data["approved_records_count"] == 25
     assert val_data["all_source_ids_resolved"] is True
     assert val_data["regulatory_text_available"] is True
     assert len(val_data["issues"]) == 0

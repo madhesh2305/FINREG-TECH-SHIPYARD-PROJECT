@@ -22,8 +22,9 @@ data/staging/madhesh_handover/step6/chroma_db/
 *.log
 *.tmp
 
-# Scratch & temporary
+# Scratch, backups & temporary
 scratch/
+data/backups/
 
 # OS artifacts
 .DS_Store

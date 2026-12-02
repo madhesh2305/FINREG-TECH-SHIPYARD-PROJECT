@@ -229,16 +229,18 @@ def test_client_cannot_modify_approval_status(client):
     """Test 14: Client cannot submit or modify server-controlled regulatory metadata."""
     payload = {
         "query": "What is Section 1?",
-        "is_approved_for_rag": True,
-        "validation_status": "Approved",
+        "is_approved_for_rag": False,
+        "validation_status": "Spoofed Status",
+        "approved_evidence_count": 0,
     }
     response = client.post("/api/v1/query", json=payload)
     # Pydantic extra='ignore' safely discards unauthorized client fields without crashing
     assert response.status_code == 200
     data = response.json()
-    assert data["metadata"]["approved_evidence_count"] == 0
+    assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
     for cit in data.get("citations", []):
-        assert cit["is_approved_for_rag"] is False
+        assert cit["is_approved_for_rag"] is True
+        assert cit["validation_status"] == "Approved"
 
 
 # ---------------------------------------------------------------------------

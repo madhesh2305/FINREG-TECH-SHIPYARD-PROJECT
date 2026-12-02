@@ -169,6 +169,7 @@ class AdviceRAGAdapter:
         resolved_area = regulatory_area.strip() if regulatory_area and regulatory_area.strip() else None
 
         resolved_filter_approved = filter_approved_only
+        tenant_only = False
         if context and isinstance(context, dict):
             if not resolved_jurisdiction:
                 jur = context.get("jurisdiction")
@@ -182,14 +183,22 @@ class AdviceRAGAdapter:
                 resolved_filter_approved = bool(context["filter_approved_only"])
             elif "approved_only" in context:
                 resolved_filter_approved = bool(context["approved_only"])
+            scope_val = str(context.get("scope") or "").strip().lower()
+            if (
+                scope_val in ("tenant_only", "project_only", "private_only")
+                or context.get("tenant_only") is True
+                or context.get("include_shared_approved") is False
+            ):
+                tenant_only = True
 
         req_ids = [r.strip() for r in requirement_ids if r and isinstance(r, str) and r.strip()] if requirement_ids else []
         adv_ids = [a.strip() for a in advisor_advice_ids if a and isinstance(a, str) and a.strip()] if advisor_advice_ids else []
 
         logger.info(
-            "Processing Advice RAG inquiry [%s] (project_id=%s, req_ids=%s, adv_ids=%s, jurisdiction=%s, area=%s, approved_only=%s): '%.60s...'",
+            "Processing Advice RAG inquiry [%s] (project_id=%s, tenant_only=%s, req_ids=%s, adv_ids=%s, jurisdiction=%s, area=%s, approved_only=%s): '%.60s...'",
             req_id,
             clean_project_id,
+            tenant_only,
             req_ids,
             adv_ids,
             resolved_jurisdiction,
@@ -206,6 +215,7 @@ class AdviceRAGAdapter:
                 filter_approved_only=resolved_filter_approved,
                 request_id=req_id,
                 project_id=clean_project_id,
+                tenant_only=tenant_only,
             )
 
             external_status = StructuredResponseBuilder.map_external_status(response)

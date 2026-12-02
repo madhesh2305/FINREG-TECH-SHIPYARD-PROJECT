@@ -135,8 +135,8 @@ def test_candidate_gating_preserved_across_all_25_records():
     normalized = normalizer.normalize_all(raw_records)
 
     for rec in normalized:
-        assert rec.is_approved_for_rag is False
-        assert rec.validation_status in ("Candidate - Awaiting Approval", "Pending SME Validation")
+        assert rec.is_approved_for_rag is True
+        assert rec.validation_status == "Approved"
 
 
 def test_active_processed_data_and_chromadb_immutability():

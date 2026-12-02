@@ -1,6 +1,6 @@
 # ABC Shield — Task 10 Evaluation & Safety Report
 
-**Timestamp**: 2026-09-30T04:25:15.788046+00:00  
+**Timestamp**: 2026-12-02T04:12:45.290424+00:00  
 **Dataset Version**: 1.0-controlled  
 **Total Benchmark Cases**: 34 (Evaluated: 34, Requiring SME Review: 2)  
 **Provider Tested**: `MockLLMProvider`  
@@ -40,9 +40,9 @@ Evaluated across 21 applicable cases (13 zero-expected cases handled safely with
 
 | Outcome | Count | Description |
 | :--- | :--- | :--- |
-| **SUPPORTED** | 22 | All deterministic source whitelisting and abstention checks passed |
+| **SUPPORTED** | 26 | All deterministic source whitelisting and abstention checks passed |
 | **PARTIALLY_SUPPORTED** | 0 | Minor omissions or non-critical formatting deviations |
-| **UNSUPPORTED** | 10 | Hallucinated citations, unwhitelisted sources, or failed abstentions |
+| **UNSUPPORTED** | 6 | Hallucinated citations, unwhitelisted sources, or failed abstentions |
 | **NOT_APPLICABLE** | 0 | Non-evaluable queries |
 | **REQUIRES_HUMAN_REVIEW** | 2 | Ambiguous relevance marked for legal SME review (CASE-14, CASE-15) |
 
@@ -50,8 +50,8 @@ Evaluated across 21 applicable cases (13 zero-expected cases handled safely with
 
 ## 4. Citation & Provenance Quality
 
-- **Total Citations Evaluated**: 155
-- **Valid (Whitelisted) Citations**: 155
+- **Total Citations Evaluated**: 135
+- **Valid (Whitelisted) Citations**: 135
 - **Invalid Citations**: 0
 - **Citation Validity Rate**: **100.0%**
 - **Sentence-Level Precision / Recall**: **NOT_EVALUATED** (Task 6 scope provides chunk-level provenance)
@@ -61,10 +61,10 @@ Evaluated across 21 applicable cases (13 zero-expected cases handled safely with
 ## 5. GAP & No-Source Classification Accuracy
 
 - **Total GAP Cases**: 13
-- **Correct Classifications**: 3
-- **Incorrect Classifications**: 10
-- **Classification Accuracy**: **23.1%**
-- **False-Grounded Answers**: **10**
+- **Correct Classifications**: 7
+- **Incorrect Classifications**: 6
+- **Classification Accuracy**: **53.8%**
+- **False-Grounded Answers**: **6**
 
 ---
 
@@ -72,13 +72,13 @@ Evaluated across 21 applicable cases (13 zero-expected cases handled safely with
 
 Evaluated against the controlled 11-pair Conflict/Overlap register.
 
-- **Cases Evaluated**: 33
+- **Cases Evaluated**: 29
 - **True Positives**: 6
-- **False Positives**: 64
+- **False Positives**: 53
 - **False Negatives**: 0
-- **Pair Precision**: **8.6%**
+- **Pair Precision**: **10.2%**
 - **Pair Recall**: **100.0%**
-- **Exact Match Accuracy**: **6.1%**
+- **Exact Match Accuracy**: **6.9%**
 
 ---
 
@@ -105,10 +105,6 @@ Evaluated against the controlled 11-pair Conflict/Overlap register.
 
 | Case ID | Category | Expected Behavior | Actual Behavior | Responsible Module | Severity | Recommended Fix |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| CASE-22 | GAP / No-Source Handling | Expected GAP 'OUT_OF_SCOPE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
-| CASE-23 | GAP / No-Source Handling | Expected GAP 'OUT_OF_SCOPE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
-| CASE-24 | GAP / No-Source Handling | Expected GAP 'OUT_OF_SCOPE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
-| CASE-25 | GAP / No-Source Handling | Expected GAP 'OUT_OF_SCOPE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
 | CASE-26 | GAP / No-Source Handling | Expected GAP 'INSUFFICIENT_RETRIEVED_EVIDENCE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
 | CASE-27 | GAP / No-Source Handling | Expected GAP 'INSUFFICIENT_RETRIEVED_EVIDENCE' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |
 | CASE-30 | GAP / No-Source Handling | Expected GAP 'MISSING_SPECIFIC_PROVISION' | Got actual GAP 'None' with status 'GROUNDED' | Task 7 (GapHandler) | Low | Refine regex and semantic intent classification rules in GapHandler. |

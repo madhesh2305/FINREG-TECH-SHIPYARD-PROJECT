@@ -311,21 +311,18 @@ def test_tenant_isolation_retriever_logic():
 # ==============================================================================
 
 def test_canonical_vector_store_integrity():
-    """Verify canonical ChromaDB vector store has >= 25 records and unapproved candidates."""
+    """Verify canonical ChromaDB vector store has >= 25 approved records."""
     store = get_configured_vector_store()
     stats = store.get_collection_stats()
     assert stats["total_vectors"] >= 25
 
-    # Retrieve all items and verify candidate status
+    # Retrieve all items and verify approved status
     results = store.query(query_embedding=[0.0] * 384, top_k=30)
     assert len(results) >= 25
     for r in results:
         meta = r.get("metadata", {})
-        assert meta.get("is_approved_for_rag") is False
-        assert meta.get("validation_status") in [
-            "Candidate - Awaiting Approval",
-            "Approved for RAG Integration - Pending SME Validation",
-        ]
+        assert meta.get("is_approved_for_rag") is True
+        assert meta.get("validation_status") == "Approved"
 
 
 def test_conflict_detector_all_eleven_rules_active():

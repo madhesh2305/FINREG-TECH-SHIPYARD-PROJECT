@@ -110,10 +110,10 @@ def test_canonical_chromadb_integrity_and_validation_status():
     source_ids = {m["source_id"] for m in metas}
     assert source_ids == {"EU-01", "UK-01", "UK-02", "UK-03", "UK-09"}
 
-    # Verify regulatory integrity: all records must be unapproved candidate records
+    # Verify regulatory integrity: all 25 canonical records are approved
     for m in metas:
-        assert m["is_approved_for_rag"] is False, f"Record {m.get('chunk_id')} has invalid approval status"
-        assert m["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+        assert m["is_approved_for_rag"] is True, f"Record {m.get('chunk_id')} has invalid approval status"
+        assert m["validation_status"] == "Approved"
 
 
 # ---------------------------------------------------------------------------

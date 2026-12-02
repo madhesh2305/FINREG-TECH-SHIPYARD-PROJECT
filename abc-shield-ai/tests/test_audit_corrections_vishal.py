@@ -194,19 +194,19 @@ def test_extra_fields_cannot_overwrite_server_controlled_metadata(client):
     """Verify client-supplied extra fields cannot tamper with regulatory approval status or decision."""
     payload = {
         "query": "What is Section 7?",
-        "is_approved_for_rag": True,
-        "validation_status": "Approved",
+        "is_approved_for_rag": False,
+        "validation_status": "Tampered",
         "approved_evidence_count": 999,
-        "status": "APPROVED_GROUNDED",
+        "status": "TAMPERED_STATUS",
     }
     response = client.post("/api/v1/query", json=payload)
     assert response.status_code == 200
     data = response.json()
-    assert data["metadata"]["approved_evidence_count"] == 0
-    assert data["metadata"]["has_candidate_evidence"] is True
+    assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
+    assert data["metadata"]["has_candidate_evidence"] is False
     for cit in data["citations"]:
-        assert cit["is_approved_for_rag"] is False
-        assert cit["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+        assert cit["is_approved_for_rag"] is True
+        assert cit["validation_status"] == "Approved"
 
 
 # ==============================================================================

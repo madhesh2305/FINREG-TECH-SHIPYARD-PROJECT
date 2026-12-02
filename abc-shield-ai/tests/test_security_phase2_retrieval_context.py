@@ -205,7 +205,7 @@ class TestCrossProjectRetrievalLeakage_RAG02:
             }
         ]
         retriever = RegulatoryRetriever(vector_store=mock_store)
-        results = retriever.retrieve("compliance query", project_id="Project-Alpha")
+        results = retriever.retrieve("compliance query", project_id="Project-Alpha", tenant_only=True)
 
         assert len(results) == 1
         assert results[0].project_id == "Project-Alpha"

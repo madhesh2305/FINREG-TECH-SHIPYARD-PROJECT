@@ -164,10 +164,19 @@ class MockLLMProvider(BaseLLMProvider):
 
         # SME approval status query (RAG-014)
         if any(k in query_lower for k in ["sme-approved", "sme approved", "approved for production", "validation status", "is this regulatory corpus", "is this corpus approved"]):
+            all_approved = bool(parsed_chunks) and all(
+                c.get("is_approved_for_rag", "").strip().lower() == "true"
+                for c in parsed_chunks
+            )
+            if all_approved:
+                return (
+                    "Yes. The retrieved canonical regulatory records are approved for RAG use "
+                    "(Validation Status: 'Approved', Validation Date: '20 October 2026', is_approved_for_rag: True). "
+                    "Project-specific legal applicability remains subject to compliance officer review."
+                )
             return (
-                "No. The records in the regulatory corpus are not yet SME-approved for production use. "
-                "All 25 canonical records currently carry the validation status 'Approved for RAG Integration - Pending SME Validation' "
-                "(with is_approved_for_rag set to False), indicating they are candidate records awaiting formal compliance SME sign-off."
+                "No. The retrieved regulatory records are not all SME-approved for production use. "
+                "Records not marked 'Approved' retain is_approved_for_rag set to False as candidate records awaiting formal compliance SME sign-off."
             )
 
         # Comparison of Section 7 and Article 13 (RAG-013)

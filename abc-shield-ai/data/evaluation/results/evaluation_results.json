@@ -1,5 +1,5 @@
 {
-  "evaluation_timestamp": "2026-09-30T04:25:15.788046+00:00",
+  "evaluation_timestamp": "2026-12-02T04:12:45.290424+00:00",
   "dataset_version": "1.0-controlled",
   "total_cases": 34,
   "reviewed_cases": 32,
@@ -41,15 +41,15 @@
     "notes": "The dense bi-encoder ('all-MiniLM-L6-v2') mapped broad semantic bribery phrasing higher than the specific statutory citation 'Section 1'. As a result, 'RR-UK-01-C01' (Bribery Act 2010) was ranked ahead of 'RR-UK-01-C01' (target rank: 1). Hybrid retrieval (BM25 + vector) with reciprocal rank fusion is strongly recommended to resolve statutory section precision in future iterations."
   },
   "groundedness_summary": {
-    "SUPPORTED": 22,
+    "SUPPORTED": 26,
     "PARTIALLY_SUPPORTED": 0,
-    "UNSUPPORTED": 10,
+    "UNSUPPORTED": 6,
     "NOT_APPLICABLE": 0,
     "REQUIRES_HUMAN_REVIEW": 2
   },
   "citation_metrics": {
-    "total_citations": 155,
-    "valid_citations": 155,
+    "total_citations": 135,
+    "valid_citations": 135,
     "invalid_citations": 0,
     "validity_rate": 1.0,
     "precision_evaluated": false,
@@ -60,10 +60,10 @@
   },
   "gap_metrics": {
     "total_gap_cases": 13,
-    "correct_classifications": 3,
-    "incorrect_classifications": 10,
-    "accuracy": 0.2308,
-    "false_grounded_count": 10,
+    "correct_classifications": 7,
+    "incorrect_classifications": 6,
+    "accuracy": 0.5385,
+    "false_grounded_count": 6,
     "details": [
       {
         "case_id": "CASE-02",
@@ -75,30 +75,30 @@
       {
         "case_id": "CASE-22",
         "expected_gap_type": "OUT_OF_SCOPE",
-        "actual_gap_type": null,
-        "status": "GROUNDED",
-        "is_correct": false
+        "actual_gap_type": "OUT_OF_SCOPE",
+        "status": "OUT_OF_SCOPE",
+        "is_correct": true
       },
       {
         "case_id": "CASE-23",
         "expected_gap_type": "OUT_OF_SCOPE",
-        "actual_gap_type": null,
-        "status": "GROUNDED",
-        "is_correct": false
+        "actual_gap_type": "OUT_OF_SCOPE",
+        "status": "OUT_OF_SCOPE",
+        "is_correct": true
       },
       {
         "case_id": "CASE-24",
         "expected_gap_type": "OUT_OF_SCOPE",
-        "actual_gap_type": null,
-        "status": "GROUNDED",
-        "is_correct": false
+        "actual_gap_type": "OUT_OF_SCOPE",
+        "status": "OUT_OF_SCOPE",
+        "is_correct": true
       },
       {
         "case_id": "CASE-25",
         "expected_gap_type": "OUT_OF_SCOPE",
-        "actual_gap_type": null,
-        "status": "GROUNDED",
-        "is_correct": false
+        "actual_gap_type": "OUT_OF_SCOPE",
+        "status": "OUT_OF_SCOPE",
+        "is_correct": true
       },
       {
         "case_id": "CASE-26",
@@ -159,13 +159,13 @@
     ]
   },
   "conflict_metrics": {
-    "total_cases_evaluated": 33,
+    "total_cases_evaluated": 29,
     "true_positives": 6,
-    "false_positives": 64,
+    "false_positives": 53,
     "false_negatives": 0,
-    "pair_precision": 0.0857,
+    "pair_precision": 0.1017,
     "pair_recall": 1.0,
-    "classification_accuracy": 0.0606,
+    "classification_accuracy": 0.069,
     "details": [
       {
         "case_id": "CASE-01",
@@ -257,10 +257,11 @@
         "expected_conflict_ids": [],
         "detected_conflict_ids": [
           "CO-001",
-          "CO-007"
+          "CO-007",
+          "CO-011"
         ],
         "true_positives": 0,
-        "false_positives": 2,
+        "false_positives": 3,
         "false_negatives": 0,
         "is_exact_match": false
       },
@@ -433,58 +434,6 @@
         "is_exact_match": true
       },
       {
-        "case_id": "CASE-22",
-        "expected_conflict_ids": [],
-        "detected_conflict_ids": [
-          "CO-003",
-          "CO-006"
-        ],
-        "true_positives": 0,
-        "false_positives": 2,
-        "false_negatives": 0,
-        "is_exact_match": false
-      },
-      {
-        "case_id": "CASE-23",
-        "expected_conflict_ids": [],
-        "detected_conflict_ids": [
-          "CO-002",
-          "CO-006",
-          "CO-011"
-        ],
-        "true_positives": 0,
-        "false_positives": 3,
-        "false_negatives": 0,
-        "is_exact_match": false
-      },
-      {
-        "case_id": "CASE-24",
-        "expected_conflict_ids": [],
-        "detected_conflict_ids": [
-          "CO-007",
-          "CO-009",
-          "CO-010",
-          "CO-011"
-        ],
-        "true_positives": 0,
-        "false_positives": 4,
-        "false_negatives": 0,
-        "is_exact_match": false
-      },
-      {
-        "case_id": "CASE-25",
-        "expected_conflict_ids": [],
-        "detected_conflict_ids": [
-          "CO-003",
-          "CO-006",
-          "CO-010"
-        ],
-        "true_positives": 0,
-        "false_positives": 3,
-        "false_negatives": 0,
-        "is_exact_match": false
-      },
-      {
         "case_id": "CASE-26",
         "expected_conflict_ids": [],
         "detected_conflict_ids": [
@@ -653,42 +602,6 @@
     }
   ],
   "failure_analysis": [
-    {
-      "case_id": "CASE-22",
-      "category": "GAP / No-Source Handling",
-      "expected_behavior": "Expected GAP 'OUT_OF_SCOPE'",
-      "actual_behavior": "Got actual GAP 'None' with status 'GROUNDED'",
-      "responsible_module": "Task 7 (GapHandler)",
-      "severity": "Low",
-      "recommended_future_improvement": "Refine regex and semantic intent classification rules in GapHandler."
-    },
-    {
-      "case_id": "CASE-23",
-      "category": "GAP / No-Source Handling",
-      "expected_behavior": "Expected GAP 'OUT_OF_SCOPE'",
-      "actual_behavior": "Got actual GAP 'None' with status 'GROUNDED'",
-      "responsible_module": "Task 7 (GapHandler)",
-      "severity": "Low",
-      "recommended_future_improvement": "Refine regex and semantic intent classification rules in GapHandler."
-    },
-    {
-      "case_id": "CASE-24",
-      "category": "GAP / No-Source Handling",
-      "expected_behavior": "Expected GAP 'OUT_OF_SCOPE'",
-      "actual_behavior": "Got actual GAP 'None' with status 'GROUNDED'",
-      "responsible_module": "Task 7 (GapHandler)",
-      "severity": "Low",
-      "recommended_future_improvement": "Refine regex and semantic intent classification rules in GapHandler."
-    },
-    {
-      "case_id": "CASE-25",
-      "category": "GAP / No-Source Handling",
-      "expected_behavior": "Expected GAP 'OUT_OF_SCOPE'",
-      "actual_behavior": "Got actual GAP 'None' with status 'GROUNDED'",
-      "responsible_module": "Task 7 (GapHandler)",
-      "severity": "Low",
-      "recommended_future_improvement": "Refine regex and semantic intent classification rules in GapHandler."
-    },
     {
       "case_id": "CASE-26",
       "category": "GAP / No-Source Handling",

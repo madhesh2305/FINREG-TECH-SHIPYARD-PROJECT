@@ -133,13 +133,14 @@ def test_matching_project_id_retrieves_only_that_projects_records():
 
 
 def test_different_project_id_retrieves_no_records(client):
-    """Test 3: A different/unassigned project_id retrieves no records (fails closed)."""
-    # 1. API endpoint with foreign project_id
+    """Test 3: Explicit tenant-only scope for an unassigned project_id retrieves no records (fails closed), while default project queries access shared approved canonical records."""
+    # 1. API endpoint with foreign project_id and explicit tenant-only scope
     res = client.post(
         "/api/v1/query",
         json={
             "query": "What procedures should commercial organisations implement to prevent bribery?",
             "project_id": "PRJ-FOREIGN-TENANT-XYZ",
+            "context": {"scope": "tenant_only"},
         },
     )
     assert res.status_code == 200
@@ -150,14 +151,23 @@ def test_different_project_id_retrieves_no_records(client):
     assert len(data["citations"]) == 0
     assert data["gap"]["gap_type"] == "NO_RETRIEVED_EVIDENCE"
 
-    # 2. Direct retriever call with foreign project_id
+    # 2. Direct retriever call with foreign project_id and tenant_only=True
     store = get_configured_vector_store()
     retriever = RegulatoryRetriever(vector_store=store)
     results = retriever.retrieve(
         "What procedures should commercial organisations implement to prevent bribery?",
         project_id="PRJ-FOREIGN-TENANT-XYZ",
+        tenant_only=True,
     )
     assert len(results) == 0
+
+    # 3. Default project-scoped query allows shared approved canonical corpus without cross-tenant leakage
+    shared_results = retriever.retrieve(
+        "What procedures should commercial organisations implement to prevent bribery?",
+        project_id="PRJ-4F46B1",
+    )
+    assert len(shared_results) > 0
+    assert all((r.project_id is None and r.is_approved_for_rag is True) or r.project_id == "PRJ-4F46B1" for r in shared_results)
 
 
 def test_null_project_id_does_not_expose_tenant_private_records():

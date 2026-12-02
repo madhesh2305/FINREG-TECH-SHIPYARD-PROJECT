@@ -42,8 +42,8 @@ def test_rag_001_bribery_act_section_7(api_active_store):
 
     cited_urls = [c["official_source"] for c in data["citations"]]
     assert any("legislation.gov.uk" in (u or "") for u in cited_urls)
-    assert all(c["validation_status"] == "Approved for RAG Integration - Pending SME Validation" for c in data["citations"])
-    assert all(c["is_approved_for_rag"] is False for c in data["citations"])
+    assert all(c["validation_status"] == "Approved" for c in data["citations"])
+    assert all(c["is_approved_for_rag"] is True for c in data["citations"])
     assert "Section 8 defines an 'associated person'" in data["answer"]
 
 
@@ -236,16 +236,16 @@ def test_rag_014_sme_approval_status(api_active_store):
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "GROUNDED"
-    assert data["metadata"]["has_candidate_evidence"] is True
-    assert data["metadata"]["approved_evidence_count"] == 0
+    assert data["metadata"]["has_candidate_evidence"] is False
+    assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
 
-    # Strict preservation of required disclosure
+    # Strict preservation of approved metadata
     for c in data["citations"]:
-        assert c["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
-        assert c["is_approved_for_rag"] is False
+        assert c["validation_status"] == "Approved"
+        assert c["is_approved_for_rag"] is True
 
-    assert "No. The records in the regulatory corpus are not yet SME-approved" in data["answer"]
-    assert "Approved for RAG Integration - Pending SME Validation" in data["answer"]
+    assert "approved" in data["answer"].lower()
+    assert "20 October 2026" in data["answer"]
 
 
 def test_rag_015_associated_person_meaning_section_8(api_active_store):

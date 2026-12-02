@@ -11,6 +11,7 @@ import logging
 from rag.ingestion.schemas import (
     SourceRegisterRecord,
     NormalizedRegulatoryRecord,
+    is_sme_approved,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,12 +75,15 @@ class RegulatoryDataNormalizer:
         # 5. Validation status
         raw_status = str(raw.get("Status") or "").strip()
         raw_val_status = str(raw.get("Validation_Status") or "").strip()
-        notes = str(raw.get("Notes_Limitations") or "").strip()
 
-        # Fail-closed provisional RAG governance (Option A: DEC-01 OPEN & RAG-014)
-        # Extraction / RAG testing approval is distinct from authoritative legal compliance SME approval.
-        # Discloses provisional RAG integration while preserving pending SME validation gating.
-        if raw_status == "Approved for RAG Integration" or (raw_val_status == "Approved" and "pending sme validation" in notes.lower()):
+        # Respect confirmed SME/programme approval (20 October 2026) while keeping unapproved/deferred sources fail-closed.
+        source_pending_or_deferred = bool(
+            source_meta
+            and any(k in source_meta.status.lower() for k in ("pending", "deferred", "candidate", "awaiting"))
+        )
+        if is_sme_approved(raw_val_status) and not source_pending_or_deferred:
+            validation_status = raw_val_status
+        elif raw_status == "Approved for RAG Integration":
             validation_status = "Approved for RAG Integration - Pending SME Validation"
         elif raw_val_status:
             validation_status = raw_val_status

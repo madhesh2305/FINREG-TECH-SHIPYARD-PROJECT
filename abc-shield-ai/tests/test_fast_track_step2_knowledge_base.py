@@ -169,31 +169,31 @@ def test_fast_track_metadata_preservation_and_validation_date():
 # ---------------------------------------------------------------------------
 
 def test_fast_track_option_a_candidate_gating():
-    """Verify fail-closed candidate gating per Option A (DEC-01 OPEN & RAG-014)."""
+    """Verify manager-approved governance across all 25 canonical records."""
     with open(FAST_TRACK_NORM_FILE, "r", encoding="utf-8") as f:
         records = json.load(f)
 
     for r in records:
-        assert r["is_approved_for_rag"] is False, f"Record {r['record_id']} illegally marked approved"
-        assert r["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+        assert r["is_approved_for_rag"] is True, f"Record {r['record_id']} expected approved"
+        assert r["validation_status"] == "Approved"
 
     with open(FAST_TRACK_CHUNKS_FILE, "r", encoding="utf-8") as f:
         chunks = json.load(f)
 
     for c in chunks:
-        assert c["is_approved_for_rag"] is False
-        assert c["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+        assert c["is_approved_for_rag"] is True
+        assert c["validation_status"] == "Approved"
 
 
 def test_fast_track_validation_report_zero_errors():
-    """Verify validation report contains exactly 25 valid records and 0 critical errors."""
+    """Verify validation report contains exactly 25 valid approved records and 0 critical errors."""
     with open(FAST_TRACK_VAL_FILE, "r", encoding="utf-8") as f:
         rep = json.load(f)
 
     assert rep["total_records"] == 25
     assert rep["valid_records_count"] == 25
-    assert rep["candidate_records_count"] == 25
-    assert rep["approved_records_count"] == 0
+    assert rep["candidate_records_count"] == 0
+    assert rep["approved_records_count"] == 25
     assert rep["all_source_ids_resolved"] is True
     assert rep["regulatory_text_available"] is True
     assert rep["issues"] == []
@@ -204,7 +204,7 @@ def test_fast_track_validation_report_zero_errors():
 # ---------------------------------------------------------------------------
 
 def test_fast_track_staged_chromadb_embedding_reusability():
-    """Verify staged ChromaDB collection contains 25 vectors with 384 dimensions and updated metadata."""
+    """Verify staged ChromaDB collection contains 25 vectors with 384 dimensions and approved metadata."""
     client = chromadb.PersistentClient(path=str(STAGED_CHROMA_DIR))
     col = client.get_collection(STAGED_COLLECTION_NAME)
 
@@ -225,14 +225,14 @@ def test_fast_track_staged_chromadb_embedding_reusability():
         doc = documents[idx]
 
         assert len(emb) == 384, f"Chunk {mid} invalid embedding dimension {len(emb)}"
-        assert meta["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+        assert meta["validation_status"] == "Approved"
         assert meta["validation_date"] == "20 October 2026"
-        assert meta["is_approved_for_rag"] is False
+        assert meta["is_approved_for_rag"] is True
         assert len(doc) > 0
 
 
 def test_fast_track_staged_retriever_returns_provisional_metadata():
-    """Verify retriever retrieves evidence chunks reflecting provisional status and candidate gating."""
+    """Verify retriever retrieves evidence chunks reflecting confirmed Approved status."""
     store = ChromaVectorStore(persist_dir=STAGED_CHROMA_DIR, collection_name=STAGED_COLLECTION_NAME)
     embedder = EmbeddingManager(model_name="all-MiniLM-L6-v2")
     retriever = RegulatoryRetriever(embedding_manager=embedder, vector_store=store)
@@ -242,13 +242,13 @@ def test_fast_track_staged_retriever_returns_provisional_metadata():
 
     top_result = results[0]
     assert top_result.record_id == "UK-01-R001"
-    assert top_result.is_approved_for_rag is False
-    assert top_result.validation_status == "Approved for RAG Integration - Pending SME Validation"
+    assert top_result.is_approved_for_rag is True
+    assert top_result.validation_status == "Approved"
     assert top_result.validation_date == "20 October 2026"
 
 
 def test_fast_track_retriever_blocks_candidates_under_approved_filter():
-    """Verify filter_approved_only=True returns 0 results because all 25 records are provisional candidates."""
+    """Verify filter_approved_only=True returns approved canonical records (and excludes any unapproved items)."""
     store = ChromaVectorStore(persist_dir=STAGED_CHROMA_DIR, collection_name=STAGED_COLLECTION_NAME)
     embedder = EmbeddingManager(model_name="all-MiniLM-L6-v2")
     retriever = RegulatoryRetriever(embedding_manager=embedder, vector_store=store)
@@ -258,7 +258,8 @@ def test_fast_track_retriever_blocks_candidates_under_approved_filter():
         top_k=5,
         filter_approved_only=True,
     )
-    assert approved_results == []
+    assert len(approved_results) > 0
+    assert all(r.is_approved_for_rag is True for r in approved_results)
 
 
 # ---------------------------------------------------------------------------

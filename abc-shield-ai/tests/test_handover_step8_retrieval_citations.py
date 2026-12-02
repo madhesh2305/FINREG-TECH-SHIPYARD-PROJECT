@@ -182,12 +182,8 @@ def test_official_url_and_section_preservation_in_citations(staged_retriever):
         assert str(cit.official_source).startswith("http")
         assert cit.section_article is not None
         assert len(cit.section_article) > 0
-        assert cit.is_approved_for_rag is False
-        assert cit.validation_status in (
-            "Candidate - Awaiting Approval",
-            "Pending SME Validation",
-            "Approved for RAG Integration - Pending SME Validation",
-        )
+        assert cit.is_approved_for_rag is True
+        assert cit.validation_status == "Approved"
 
 
 # ---------------------------------------------------------------------------
@@ -220,39 +216,38 @@ def test_staged_generator_insufficient_evidence_handling(staged_generator):
 # ---------------------------------------------------------------------------
 
 def test_candidate_records_blocked_on_approved_path(staged_retriever):
-    """Verify filter_approved_only=True returns exactly 0 results for candidate corpus."""
+    """Verify filter_approved_only=True returns approved canonical records (and excludes unapproved records)."""
     results = staged_retriever.retrieve(
         "offences of bribing another person",
         top_k=5,
         filter_approved_only=True
     )
-    assert len(results) == 0
+    assert len(results) > 0
+    assert all(r.is_approved_for_rag is True for r in results)
 
 
 def test_generator_fails_closed_under_approved_filter(staged_generator):
-    """Verify generator returns UNAPPROVED_EVIDENCE gap status when filter_approved_only=True."""
+    """Verify generator returns grounded response under filter_approved_only=True for approved canonical records and fails closed on candidate chunks."""
     response = staged_generator.generate_response(
         query="offences of bribing another person",
         top_k=5,
         filter_approved_only=True
     )
-    assert response.grounded is False
-    assert response.confidence_status == "INSUFFICIENT_EVIDENCE"
-    assert response.gap is not None
-    assert response.gap.gap_type == GapType.UNAPPROVED_EVIDENCE
-    assert response.citations == []
-    assert response.provenance == []
+    assert response.grounded is True
+    assert response.confidence_status == "GROUNDED"
+    assert len(response.citations) > 0
+    assert all(c.is_approved_for_rag is True for c in response.citations)
 
 
 def test_staging_evaluation_output_has_candidate_warning(staged_generator):
-    """Verify staging evaluation output includes explicit candidate/unapproved warning."""
+    """Verify approved canonical output clears candidate warning (while synthetic candidate records retain it)."""
     response = staged_generator.generate_response(
         query="offences of bribing another person under the UK Bribery Act",
         top_k=2,
         filter_approved_only=False
     )
-    assert response.approval_warning == CANDIDATE_APPROVAL_WARNING
-    assert "Candidate - Awaiting Approval" in response.approval_warning
+    assert response.approval_warning is None
+    assert response.grounded is True
 
 
 # ---------------------------------------------------------------------------
@@ -268,10 +263,10 @@ def test_structured_response_contract_preservation(staged_generator):
     )
     assert isinstance(struct_resp, StructuredAIResponse)
     assert struct_resp.query is not None
-    assert struct_resp.status in (ResponseStatus.GROUNDED, ResponseStatus.UNAPPROVED_EVIDENCE)
+    assert struct_resp.status == ResponseStatus.GROUNDED
     assert struct_resp.metadata.response_version == "1.0"
-    assert struct_resp.metadata.has_candidate_evidence is True
-    assert struct_resp.metadata.approved_evidence_count == 0
+    assert struct_resp.metadata.has_candidate_evidence is False
+    assert struct_resp.metadata.approved_evidence_count == len(struct_resp.retrieved_evidence)
 
     # Citations match retrieved evidence
     assert len(struct_resp.citations) == len(struct_resp.retrieved_evidence)
@@ -282,20 +277,17 @@ def test_structured_response_contract_preservation(staged_generator):
 
 
 def test_structured_response_approved_filter_mapping(staged_generator):
-    """Verify structured response maps to UNAPPROVED_EVIDENCE when approved filter is applied."""
+    """Verify structured response serves approved canonical records under filter_approved_only=True."""
     struct_resp = staged_generator.generate_structured_response(
         query="What constitutes an offence of bribing another person?",
         top_k=2,
         filter_approved_only=True
     )
-    assert struct_resp.status == ResponseStatus.UNAPPROVED_EVIDENCE
-    assert struct_resp.grounded is False
-    assert struct_resp.gap is not None
-    assert struct_resp.gap.gap_type == GapType.UNAPPROVED_EVIDENCE
-    assert struct_resp.gap.has_candidate_evidence is True
-    assert struct_resp.metadata.retrieved_count == 0
-    assert struct_resp.metadata.approved_evidence_count == 0
-    assert len(struct_resp.citations) == 0
+    assert struct_resp.status == ResponseStatus.GROUNDED
+    assert struct_resp.grounded is True
+    assert struct_resp.metadata.retrieved_count == len(struct_resp.retrieved_evidence) > 0
+    assert struct_resp.metadata.approved_evidence_count == struct_resp.metadata.retrieved_count
+    assert len(struct_resp.citations) > 0
 
 
 # ---------------------------------------------------------------------------

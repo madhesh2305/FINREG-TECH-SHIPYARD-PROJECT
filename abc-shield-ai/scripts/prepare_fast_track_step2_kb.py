@@ -92,8 +92,8 @@ def run_prepare_fast_track_kb():
     )
     assert validation_report.total_records == 25
     assert validation_report.valid_records_count == 25
-    assert validation_report.candidate_records_count == 25
-    assert validation_report.approved_records_count == 0
+    assert validation_report.candidate_records_count == 0
+    assert validation_report.approved_records_count == 25
     assert not validation_report.has_critical_errors
 
     # 5. Generate chunks
@@ -135,7 +135,7 @@ def run_prepare_fast_track_kb():
             "is_approved_for_rag": c.is_approved_for_rag,
             "text_type": c.text_type,
             "retrieval_text_preview": c.text[:120] + "...",
-            "governance_note": "Option A provisional RAG integration; final compliance SME validation pending per Master Handover Tracker DEC-01 (OPEN)",
+            "governance_note": "SME/Programme validation approved (20 October 2026; Mohan / TTVCOM Programme Lead)",
         }
 
     meta_map_path = FAST_TRACK_STAGING_DIR / "metadata_mapping.json"
@@ -170,9 +170,9 @@ def run_prepare_fast_track_kb():
     logger.info(f"Sample UK-01-R001-C01 validation_date: {sample_meta['validation_date']}")
     logger.info(f"Sample UK-01-R001-C01 is_approved_for_rag: {sample_meta['is_approved_for_rag']}")
     logger.info(f"Sample UK-01-R001-C01 embedding dimension preserved: {len(sample_emb)}")
-    assert sample_meta["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
+    assert sample_meta["validation_status"] == "Approved"
     assert sample_meta["validation_date"] == "20 October 2026"
-    assert sample_meta["is_approved_for_rag"] is False
+    assert sample_meta["is_approved_for_rag"] is True
     assert len(sample_emb) == 384
 
     # 9. Verify Active Stores Immutability
@@ -198,12 +198,12 @@ def run_prepare_fast_track_kb():
             "approved_records": validation_report.approved_records_count,
             "critical_errors": validation_report.has_critical_errors,
         },
-        "option_a_governance": {
-            "validation_status": "Approved for RAG Integration - Pending SME Validation",
+        "approval_governance": {
+            "validation_status": "Approved",
             "validation_date": "20 October 2026",
-            "is_approved_for_rag": False,
-            "tracker_decision": "DEC-01 OPEN",
-            "test_case_alignment": "RAG-014",
+            "is_approved_for_rag": True,
+            "approved_by": "Mohan / TTVCOM Programme Lead",
+            "approved_records": validation_report.approved_records_count,
         },
         "chromadb_staging": {
             "persist_dir": str(STAGED_CHROMA_DIR),

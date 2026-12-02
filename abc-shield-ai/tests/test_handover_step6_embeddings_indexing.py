@@ -177,15 +177,11 @@ def test_candidate_gating_preserved(staged_collection_data):
     approved_count = sum(1 for m in metadatas if m.get("is_approved_for_rag") is True)
     candidate_count = sum(1 for m in metadatas if m.get("is_approved_for_rag") is False)
 
-    assert approved_count == 0
-    assert candidate_count == 25
+    assert approved_count == 25
+    assert candidate_count == 0
 
     for m in metadatas:
-        assert m["validation_status"] in (
-            "Candidate - Awaiting Approval",
-            "Pending SME Validation",
-            "Approved for RAG Integration - Pending SME Validation",
-        )
+        assert m["validation_status"] == "Approved"
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +201,7 @@ def test_persistence_and_reload_fresh_client():
     assert len(data["embeddings"][0]) == 384
     assert len(data["documents"]) == 25
     assert len(data["metadatas"]) == 25
-    assert all(m["is_approved_for_rag"] is False for m in data["metadatas"])
+    assert all(m["is_approved_for_rag"] is True for m in data["metadatas"])
 
 
 # ---------------------------------------------------------------------------
@@ -213,19 +209,19 @@ def test_persistence_and_reload_fresh_client():
 # ---------------------------------------------------------------------------
 
 def test_staged_retrieval_smoke_test(staged_vector_store):
-    """Verify that RegulatoryRetriever can query the staged store and return valid results."""
+    """Verify that RegulatoryRetriever can query the staged store and return approved canonical results."""
     retriever = RegulatoryRetriever(vector_store=staged_vector_store)
 
-    # 1. Candidate-inclusive retrieval returns candidate results
     results = retriever.retrieve("bribery offence", top_k=3, filter_approved_only=False)
     assert len(results) == 3
     assert results[0].similarity_score > 0.50
     assert results[0].chunk_id.startswith("UK-01-")
-    assert results[0].is_approved_for_rag is False
+    assert results[0].is_approved_for_rag is True
 
-    # 2. Approved-only retrieval returns 0 results (fail-closed gate)
+    # Approved-only retrieval returns the approved canonical records
     approved_results = retriever.retrieve("bribery offence", top_k=3, filter_approved_only=True)
-    assert len(approved_results) == 0
+    assert len(approved_results) == 3
+    assert all(r.is_approved_for_rag is True for r in approved_results)
 
 
 # ---------------------------------------------------------------------------

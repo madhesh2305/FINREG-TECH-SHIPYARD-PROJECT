@@ -52,6 +52,86 @@ class RegulatoryRetriever:
         self.embedding_manager = embedding_manager or EmbeddingManager()
         self.vector_store = vector_store or ChromaVectorStore()
 
+    def _build_where_filter(
+        self,
+        filter_approved_only: bool = False,
+        jurisdiction: Optional[str] = None,
+        project_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Build a ChromaDB metadata where filter from explicit filter arguments."""
+        where_clauses = []
+        if filter_approved_only:
+            where_clauses.append({"is_approved_for_rag": True})
+        if jurisdiction and jurisdiction.strip():
+            jur_req = jurisdiction.strip()
+            if jur_req.upper() in ("EU", "EU-LEVEL"):
+                where_clauses.append({"jurisdiction": {"$in": ["EU", "EU-level"]}})
+            elif jur_req.upper() in ("UK", "UNITED KINGDOM"):
+                where_clauses.append({"jurisdiction": {"$in": ["UK", "United Kingdom"]}})
+            else:
+                where_clauses.append({"jurisdiction": jur_req})
+        if project_id and project_id.strip():
+            where_clauses.append({"project_id": project_id.strip()})
+
+        if len(where_clauses) == 1:
+            return where_clauses[0]
+        if len(where_clauses) > 1:
+            return {"$and": where_clauses}
+        return None
+
+    @staticmethod
+    def _map_raw_results(raw_results: List[Dict[str, Any]]) -> List[RetrievalResult]:
+        """Map raw vector store hits to typed RetrievalResult objects."""
+        results: List[RetrievalResult] = []
+        for r in raw_results:
+            meta = r.get("metadata", {})
+            results.append(
+                RetrievalResult(
+                    chunk_id=r["chunk_id"],
+                    record_id=meta.get("record_id", ""),
+                    source_id=meta.get("source_id", ""),
+                    regulation=meta.get("regulation", ""),
+                    regulator=meta.get("regulator", ""),
+                    jurisdiction=meta.get("jurisdiction", ""),
+                    section_article=meta.get("section_article", ""),
+                    title=meta.get("title", ""),
+                    text=r["text"],
+                    text_type=meta.get("text_type", "requirement_paraphrase"),
+                    topic=meta.get("topic") or None,
+                    official_source=meta.get("official_source") or None,
+                    version_date=meta.get("version_date") or None,
+                    effective_date=meta.get("effective_date") or None,
+                    validation_status=meta.get("validation_status", "Candidate - Awaiting Approval"),
+                    validation_date=meta.get("validation_date") or None,
+                    is_approved_for_rag=bool(meta.get("is_approved_for_rag", False)),
+                    authority_level=meta.get("authority_level") or None,
+                    source_type=meta.get("source_type") or None,
+                    similarity_score=r.get("similarity_score", 0.0),
+                    distance=r.get("distance", 0.0),
+                    project_id=meta.get("project_id") or None,
+                )
+            )
+        return results
+
+    @staticmethod
+    def _filter_jurisdiction_and_approval(
+        results: List[RetrievalResult],
+        filter_approved_only: bool = False,
+        jurisdiction: Optional[str] = None,
+    ) -> List[RetrievalResult]:
+        """Apply defense-in-depth post-retrieval approval and jurisdiction checks."""
+        if filter_approved_only:
+            results = [r for r in results if r.is_approved_for_rag is True]
+        if jurisdiction and jurisdiction.strip():
+            jur_req = jurisdiction.strip().upper()
+            if jur_req in ("EU", "EU-LEVEL"):
+                results = [r for r in results if r.jurisdiction.upper() in ("EU", "EU-LEVEL")]
+            elif jur_req in ("UK", "UNITED KINGDOM"):
+                results = [r for r in results if r.jurisdiction.upper() in ("UK", "UNITED KINGDOM")]
+            else:
+                results = [r for r in results if r.jurisdiction.lower() == jurisdiction.strip().lower()]
+        return results
+
     def retrieve(
         self,
         query: str,
@@ -59,6 +139,7 @@ class RegulatoryRetriever:
         filter_approved_only: bool = False,
         jurisdiction: Optional[str] = None,
         project_id: Optional[str] = None,
+        tenant_only: bool = False,
     ) -> List[RetrievalResult]:
         """Retrieve the most relevant regulatory chunks for a query.
 
@@ -68,6 +149,8 @@ class RegulatoryRetriever:
             filter_approved_only: If True, only returns chunks where is_approved_for_rag == True.
             jurisdiction: Optional jurisdiction filter (e.g. "UK" or "EU").
             project_id: Optional project or tenant filter for multi-tenant isolation.
+            tenant_only: If True when project_id is provided, restrict retrieval strictly
+                to project-owned documents and exclude the shared canonical corpus.
 
         Returns:
             List of RetrievalResult objects representing retrieved evidence.
@@ -88,82 +171,82 @@ class RegulatoryRetriever:
 
         # 1. Generate query embedding
         query_embedding = self.embedding_manager.embed_text(clean_query)
-
-        # 2. Build metadata filter conditions
-        where_clauses = []
-        if filter_approved_only:
-            where_clauses.append({"is_approved_for_rag": True})
-        if jurisdiction and jurisdiction.strip():
-            jur_req = jurisdiction.strip()
-            if jur_req.upper() in ("EU", "EU-LEVEL"):
-                where_clauses.append({"jurisdiction": {"$in": ["EU", "EU-level"]}})
-            elif jur_req.upper() in ("UK", "UNITED KINGDOM"):
-                where_clauses.append({"jurisdiction": {"$in": ["UK", "United Kingdom"]}})
-            else:
-                where_clauses.append({"jurisdiction": jur_req})
-        if project_id and project_id.strip():
-            where_clauses.append({"project_id": project_id.strip()})
-
-        where_filter = None
-        if len(where_clauses) == 1:
-            where_filter = where_clauses[0]
-        elif len(where_clauses) > 1:
-            where_filter = {"$and": where_clauses}
-
-        # 3. Query vector store with candidate pool
         pool_k = max(safe_top_k * 4, 25)
+        clean_pid = project_id.strip() if project_id and project_id.strip() else None
+
+        if clean_pid:
+            # 2a. Retrieve project-owned tenant documents strictly matching clean_pid
+            tenant_where = self._build_where_filter(
+                filter_approved_only=filter_approved_only,
+                jurisdiction=jurisdiction,
+                project_id=clean_pid,
+            )
+            tenant_raw = self.vector_store.query(
+                query_embedding=query_embedding,
+                top_k=pool_k,
+                where=tenant_where,
+            )
+            tenant_results = [
+                r
+                for r in self._filter_jurisdiction_and_approval(
+                    self._map_raw_results(tenant_raw),
+                    filter_approved_only=filter_approved_only,
+                    jurisdiction=jurisdiction,
+                )
+                if r.project_id == clean_pid
+            ]
+
+            if tenant_only:
+                return self._rerank_candidates(clean_query, tenant_results, top_k=safe_top_k)
+
+            # 2b. Default project-scoped mode (AI-RAG-01): also include shared approved canonical
+            # regulatory records (project_id is None and is_approved_for_rag is True).
+            shared_where = self._build_where_filter(
+                filter_approved_only=True,
+                jurisdiction=jurisdiction,
+                project_id=None,
+            )
+            shared_raw = self.vector_store.query(
+                query_embedding=query_embedding,
+                top_k=pool_k,
+                where=shared_where,
+            )
+            shared_results = [
+                r
+                for r in self._filter_jurisdiction_and_approval(
+                    self._map_raw_results(shared_raw),
+                    filter_approved_only=True,
+                    jurisdiction=jurisdiction,
+                )
+                if (not r.project_id) and (r.is_approved_for_rag is True)
+            ]
+
+            by_chunk_id: Dict[str, RetrievalResult] = {r.chunk_id: r for r in shared_results}
+            for tr in tenant_results:
+                by_chunk_id[tr.chunk_id] = tr
+            merged_results = sorted(by_chunk_id.values(), key=lambda r: r.similarity_score, reverse=True)
+            return self._rerank_candidates(clean_query, merged_results, top_k=safe_top_k)
+
+        # 3. Null/empty project_id: query public shared regulatory corpus only; never expose tenant-private records
+        public_where = self._build_where_filter(
+            filter_approved_only=filter_approved_only,
+            jurisdiction=jurisdiction,
+            project_id=None,
+        )
         raw_results = self.vector_store.query(
             query_embedding=query_embedding,
             top_k=pool_k,
-            where=where_filter,
+            where=public_where,
         )
-
-        # 4. Map raw results to typed RetrievalResult objects
-        results: List[RetrievalResult] = []
-        for r in raw_results:
-            meta = r.get("metadata", {})
-            res = RetrievalResult(
-                chunk_id=r["chunk_id"],
-                record_id=meta.get("record_id", ""),
-                source_id=meta.get("source_id", ""),
-                regulation=meta.get("regulation", ""),
-                regulator=meta.get("regulator", ""),
-                jurisdiction=meta.get("jurisdiction", ""),
-                section_article=meta.get("section_article", ""),
-                title=meta.get("title", ""),
-                text=r["text"],
-                text_type=meta.get("text_type", "requirement_paraphrase"),
-                topic=meta.get("topic") or None,
-                official_source=meta.get("official_source") or None,
-                version_date=meta.get("version_date") or None,
-                effective_date=meta.get("effective_date") or None,
-                validation_status=meta.get("validation_status", "Candidate - Awaiting Approval"),
-                validation_date=meta.get("validation_date") or None,
-                is_approved_for_rag=bool(meta.get("is_approved_for_rag", False)),
-                authority_level=meta.get("authority_level") or None,
-                source_type=meta.get("source_type") or None,
-                similarity_score=r.get("similarity_score", 0.0),
-                distance=r.get("distance", 0.0),
-                project_id=meta.get("project_id") or None,
+        results = [
+            r
+            for r in self._filter_jurisdiction_and_approval(
+                self._map_raw_results(raw_results),
+                filter_approved_only=filter_approved_only,
+                jurisdiction=jurisdiction,
             )
-            results.append(res)
-
-        # 5. Defense-in-depth post-retrieval validation
-        if filter_approved_only:
-            results = [r for r in results if r.is_approved_for_rag is True]
-        if jurisdiction and jurisdiction.strip():
-            jur_req = jurisdiction.strip().upper()
-            if jur_req in ("EU", "EU-LEVEL"):
-                results = [r for r in results if r.jurisdiction.upper() in ("EU", "EU-LEVEL")]
-            elif jur_req in ("UK", "UNITED KINGDOM"):
-                results = [r for r in results if r.jurisdiction.upper() in ("UK", "UNITED KINGDOM")]
-            else:
-                results = [r for r in results if r.jurisdiction.lower() == jurisdiction.strip().lower()]
-        if project_id and project_id.strip():
-            results = [r for r in results if r.project_id == project_id.strip()]
-        else:
-            # Null/empty project_id: queries public regulatory corpus only; never expose tenant-private records
-            results = [r for r in results if not r.project_id]
+            if not r.project_id
+        ]
 
         return self._rerank_candidates(clean_query, results, top_k=safe_top_k)
 

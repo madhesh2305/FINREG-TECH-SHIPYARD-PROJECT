@@ -154,15 +154,15 @@ else:
     metas = data['metadatas']
     embs = data['embeddings']
     sources = sorted({m.get('source_id') for m in metas})
-    all_unapproved = all(m.get('is_approved_for_rag') is False for m in metas)
-    all_pending = all(m.get('validation_status') == 'Approved for RAG Integration - Pending SME Validation' for m in metas)
+    all_approved = all(m.get('is_approved_for_rag') is True for m in metas)
+    all_approved_status = all(m.get('validation_status') == 'Approved' for m in metas)
     dims_ok = (embs is not None and len(embs) == len(ids) and all(len(e) == 384 for e in embs))
     print(json.dumps({
         'exists': True,
         'count': len(ids),
         'sources': sources,
-        'all_unapproved': all_unapproved,
-        'all_pending_status': all_pending,
+        'all_approved': all_approved,
+        'all_approved_status': all_approved_status,
         'dims_ok': dims_ok
     }))
 "@
@@ -172,8 +172,8 @@ else:
 
     $expectedSources = @("EU-01", "UK-01", "UK-02", "UK-03", "UK-09")
     $sourcesMatch = ($null -ne $dbInfo.sources) -and (@(Compare-Object $expectedSources $dbInfo.sources).Count -eq 0)
-    $recordsOk = ([bool]$dbInfo.exists) -and ($dbInfo.count -eq 25) -and $sourcesMatch -and ([bool]$dbInfo.all_unapproved) -and ([bool]$dbInfo.all_pending_status) -and ([bool]$dbInfo.dims_ok)
-    Add-CheckResult -Name "7. 25 Records & Governance" -Passed $recordsOk -Details "count=$($dbInfo.count), sources=$($dbInfo.sources -join ','), unapproved=$($dbInfo.all_unapproved), pending_status=$($dbInfo.all_pending_status)"
+    $recordsOk = ([bool]$dbInfo.exists) -and ($dbInfo.count -eq 25) -and $sourcesMatch -and ([bool]$dbInfo.all_approved) -and ([bool]$dbInfo.all_approved_status) -and ([bool]$dbInfo.dims_ok)
+    Add-CheckResult -Name "7. 25 Records & Governance" -Passed $recordsOk -Details "count=$($dbInfo.count), sources=$($dbInfo.sources -join ','), approved=$($dbInfo.all_approved), approved_status=$($dbInfo.all_approved_status)"
 } else {
     Add-CheckResult -Name "6. Canonical Collection" -Passed $false -Details "Skipped: directory missing"
     Add-CheckResult -Name "7. 25 Records & Governance" -Passed $false -Details "Skipped: directory missing"

@@ -140,13 +140,12 @@ def test_live_query_uk_bribery_act_retrieval_citations_and_candidate_warning(cli
     c0 = resp_obj.citations[0]
     assert c0.chunk_id.startswith("UK-01-")
     assert c0.official_source == "https://www.legislation.gov.uk/ukpga/2010/23/section/1"
-    assert c0.validation_status == "Approved for RAG Integration - Pending SME Validation"
-    assert c0.is_approved_for_rag is False
+    assert c0.validation_status == "Approved"
+    assert c0.is_approved_for_rag is True
 
-    # Verify candidate metadata and human review requirement
-    assert resp_obj.metadata.has_candidate_evidence is True
-    assert resp_obj.metadata.requires_human_review is True
-    assert resp_obj.metadata.approved_evidence_count == 0
+    # Verify approved metadata
+    assert resp_obj.metadata.has_candidate_evidence is False
+    assert resp_obj.metadata.approved_evidence_count == len(resp_obj.retrieved_evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -177,19 +176,19 @@ def test_live_query_eu_directive_retrieval_citations(client):
     assert len(eu_cits) > 0
     for cit in eu_cits:
         assert "europa.eu" in cit.official_source or "eur-lex" in cit.official_source
-        assert cit.validation_status == "Approved for RAG Integration - Pending SME Validation"
-        assert cit.is_approved_for_rag is False
+        assert cit.validation_status == "Approved"
+        assert cit.is_approved_for_rag is True
         assert cit.jurisdiction == "EU-level"
 
-    assert resp_obj.metadata.has_candidate_evidence is True
+    assert resp_obj.metadata.has_candidate_evidence is False
 
 
 # ---------------------------------------------------------------------------
-# 5. Approved-Only Query Fails Closed (Zero Candidate Advice)
+# 5. Approved-Only Query Returns Approved Canonical Records
 # ---------------------------------------------------------------------------
 
 def test_approved_only_query_fails_closed_zero_candidate_advice(client):
-    """Test 7: Approved-only query (filter_approved_only=True) returns UNAPPROVED_EVIDENCE and zero citations."""
+    """Test 7: Approved-only query (filter_approved_only=True) returns approved canonical evidence only."""
     reset_grounded_generator()
     query_payload = {
         "query": "What procedures should commercial organisations implement to prevent bribery?",
@@ -203,19 +202,13 @@ def test_approved_only_query_fails_closed_zero_candidate_advice(client):
     data = response.json()
 
     resp_obj = StructuredAIResponse(**data)
-    # Fail closed: must NOT be grounded, must NOT serve unapproved candidate evidence
-    assert resp_obj.status == ResponseStatus.UNAPPROVED_EVIDENCE
-    assert resp_obj.grounded is False
-    assert len(resp_obj.citations) == 0
-    assert len(resp_obj.retrieved_evidence) == 0
-    assert resp_obj.metadata.retrieved_count == 0
-    assert resp_obj.metadata.approved_evidence_count == 0
-
-    # Gap structure must indicate candidate evidence exists in corpus but cannot be queried
-    assert resp_obj.gap is not None
-    assert resp_obj.gap.gap_type == GapType.UNAPPROVED_EVIDENCE
-    assert resp_obj.gap.has_candidate_evidence is True
-    assert resp_obj.metadata.requires_human_review is True
+    assert resp_obj.status == ResponseStatus.GROUNDED
+    assert resp_obj.grounded is True
+    assert len(resp_obj.citations) > 0
+    assert len(resp_obj.retrieved_evidence) > 0
+    assert resp_obj.metadata.approved_evidence_count == len(resp_obj.retrieved_evidence)
+    assert resp_obj.metadata.has_candidate_evidence is False
+    assert all(c.is_approved_for_rag is True for c in resp_obj.citations)
 
 
 # ---------------------------------------------------------------------------
@@ -254,11 +247,11 @@ def test_advice_compare_endpoint_with_canonical_corpus_and_conflict_co001(client
     conflict_ids = [rel["conflict_id"] for rel in data.get("relationships", [])]
     assert "CO-001" in conflict_ids
 
-    # Supporting evidence traces to canonical chunks
+    # Supporting evidence traces to approved canonical chunks
     assert len(data["citations"]) > 0
     for cit in data["citations"]:
-        assert cit["validation_status"] == "Approved for RAG Integration - Pending SME Validation"
-        assert cit["is_approved_for_rag"] is False
+        assert cit["validation_status"] == "Approved"
+        assert cit["is_approved_for_rag"] is True
 
 
 # ---------------------------------------------------------------------------
