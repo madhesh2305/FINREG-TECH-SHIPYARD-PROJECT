@@ -111,6 +111,15 @@ def test_ai_rag_01_project_scoped_shared_approved_plus_tenant_isolation():
     assert data["grounded"] is True
     assert len(data["citations"]) > 0
     assert data["metadata"]["approved_evidence_count"] == len(data["retrieved_evidence"])
+    for cit in data["citations"]:
+        assert cit.get("regulation")
+        assert cit.get("title")
+        assert cit.get("topic")
+        assert cit.get("regulator")
+        assert cit.get("section_article")
+        assert cit.get("official_source")
+        assert cit["validation_status"] == "Approved"
+        assert cit["is_approved_for_rag"] is True
     for ev in data["retrieved_evidence"]:
         assert ev.get("project_id") in (None, "PRJ-4F46B1")
         assert ev["is_approved_for_rag"] is True

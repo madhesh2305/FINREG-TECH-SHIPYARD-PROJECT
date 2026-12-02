@@ -330,6 +330,13 @@ class MockLLMProvider(BaseLLMProvider):
                     "None of the supplied evidence chunks address practical anti-bribery controls."
                 )
 
+        # Guard against hypothetical non-existent instruments
+        if "hypothetical" in query_lower:
+            return (
+                "The available regulatory evidence is insufficient to answer this question. "
+                "The retrieved corpus does not contain provisions for hypothetical instruments."
+            )
+
         # Fallback keyword matching against supplied chunks
         query_words = set(re.findall(r"\b\w{4,}\b", query_lower))
         stop_words = {"what", "does", "about", "which", "there", "their", "under", "apply", "have", "with", "from"}
