@@ -74,8 +74,12 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
       // 3. Pending invitations (strictly excluding any already accepted or member advisors)
       const pendingEmails = new Set();
+      const inviteByEmail = new Map();
       allInvites.forEach((inv) => {
         const em = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || inv.advisor?.email || '').toLowerCase().trim();
+        if (em && !inviteByEmail.has(em)) {
+          inviteByEmail.set(em, inv);
+        }
         if (em && !acceptedEmails.has(em) && !memberEmails.has(em)) {
           const st = (inv.invitation_status || inv.status || inv.state || 'PENDING').toUpperCase();
           if (st === 'PENDING' || st === 'INVITED') {
@@ -88,6 +92,7 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
         setAdvisors(
           live.map((u) => {
             const emailLower = (u.email || u.contact_email || '').toLowerCase().trim();
+            const matchedInvite = inviteByEmail.get(emailLower) || null;
             const isAccepted = acceptedEmails.has(emailLower) || memberEmails.has(emailLower);
             const isPending = !isAccepted && pendingEmails.has(emailLower);
             const isInvited = isAccepted || isPending;
@@ -104,6 +109,9 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
             return {
               id: u.advisor_profile_id || u.user_id,
               user_id: u.user_id,
+              invitation_id: matchedInvite?.invitation_id || matchedInvite?.id || null,
+              invitationId: matchedInvite?.invitation_id || matchedInvite?.id || null,
+              invitedProjectId: matchedInvite?.project_id || matchedInvite?.projectId || matchedInvite?.project_code || pid || null,
               name: u.full_name || u.name || 'Advisor',
               avatar: (u.full_name || u.name || 'AD')
                 .split(' ')
@@ -250,36 +258,25 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
     }
   };
 
-  // Cancel Invitation -> Removes advisor from "My Invited Advisors" and re-enables "Invite" button
+  // Cancel Invitation -> Uses exact invitation_id & canonical project route (UAT-INVITE-CANCEL-01)
   const handleCancelInvitation = async (adv) => {
-    const projId = activeProject?.project_id || activeProject?.id || activeProject?.project_code;
+    const projId = adv.invitedProjectId || activeProject?.id || activeProject?.project_code || activeProject?.project_id;
     if (!projId) {
       setToastMsg('No active project selected. Unable to cancel invitation.');
       setTimeout(() => setToastMsg(null), 3500);
       return;
     }
-    const invId = adv.invitationId || adv.invitation_id || adv.id;
+    const invId = adv.invitation_id || adv.invitationId;
+    if (!invId) {
+      setToastMsg('Cannot cancel: Backend invitation ID is unavailable. Please refresh the list.');
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
 
     try {
       await cancelAdvisorInvitation(projId, invId, adv.email || adv.id);
-      setAdvisors((prevAdvisors) =>
-        prevAdvisors.map((a) =>
-          a.id === adv.id || (a.email && adv.email && a.email.toLowerCase() === adv.email.toLowerCase())
-            ? {
-                ...a,
-                isInvited: false,
-                isPending: false,
-                isAccepted: false,
-                isMember: false,
-                status: 'Available',
-                statusColor: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80',
-                dotColor: 'bg-emerald-500',
-              }
-            : a
-        )
-      );
       await fetchLiveAdvisors();
-      setToastMsg(`Invitation cancelled for ${adv.name}. "Invite" button re-enabled.`);
+      setToastMsg(`Invitation cancelled for ${adv.name}.`);
       setTimeout(() => setToastMsg(null), 3000);
     } catch (e) {
       console.warn('cancelAdvisorInvitation failed:', e);

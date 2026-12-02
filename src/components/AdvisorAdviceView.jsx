@@ -1,13 +1,25 @@
 import React, { useState, useEffect } from 'react';
-import { ArrowLeft, Check, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react';
-import { getProjectAdvice, updateProjectAdvice } from '../services/advisorService';
+import { ArrowLeft, Check, CheckCircle2, AlertTriangle, RefreshCw, MessageSquare } from 'lucide-react';
+import {
+  getProjectAdvice,
+  updateProjectAdvice,
+  requestAdviceClarification,
+  getAdviceClarifications,
+} from '../services/advisorService';
 
-export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
+export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigateToDecisions, onAdviceAction }) {
   const [selectedAdvice, setSelectedAdvice] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
   const [statusError, setStatusError] = useState(null);
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [adviceList, setAdviceList] = useState([]);
+
+  // UAT-CLARIFICATION-01: Real clarification request form & thread state
+  const [isClarificationOpen, setIsClarificationOpen] = useState(false);
+  const [clarificationMessage, setClarificationMessage] = useState('');
+  const [isSubmittingClarification, setIsSubmittingClarification] = useState(false);
+  const [clarificationError, setClarificationError] = useState(null);
+  const [clarificationsThread, setClarificationsThread] = useState([]);
 
   const mapAdviceRecords = (data) =>
     Array.isArray(data)
@@ -109,6 +121,7 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
 
       setToastMsg(`Advice status updated and verified from backend for ${id}`);
       setTimeout(() => setToastMsg(null), 3000);
+      if (onAdviceAction) onAdviceAction();
     } catch (err) {
       console.warn('[AdvisorAdviceView] Backend status update failed:', err.message);
       const errMsg = err.message || 'Server error';
@@ -117,6 +130,57 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
       setTimeout(() => setToastMsg(null), 4000);
     } finally {
       setIsUpdatingStatus(false);
+    }
+  };
+
+  useEffect(() => {
+    let isMounted = true;
+    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
+    const aid = selectedAdvice?.advice_id;
+    setIsClarificationOpen(false);
+    setClarificationMessage('');
+    setClarificationError(null);
+    if (!pid || !aid) {
+      setClarificationsThread([]);
+      return () => {
+        isMounted = false;
+      };
+    }
+    getAdviceClarifications(pid, aid)
+      .then((list) => {
+        if (isMounted) setClarificationsThread(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (isMounted) setClarificationsThread([]);
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [selectedAdvice?.advice_id, activeProject]);
+
+  const handleSubmitClarification = async (e) => {
+    if (e) e.preventDefault();
+    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
+    const aid = selectedAdvice?.advice_id;
+    if (!pid || !aid) {
+      setClarificationError('Project ID and backend advice ID are required to request clarification.');
+      return;
+    }
+    setIsSubmittingClarification(true);
+    setClarificationError(null);
+    try {
+      await requestAdviceClarification(pid, aid, { message: clarificationMessage });
+      const updatedThread = await getAdviceClarifications(pid, aid).catch(() => []);
+      setClarificationsThread(Array.isArray(updatedThread) ? updatedThread : []);
+      setClarificationMessage('');
+      setIsClarificationOpen(false);
+      setToastMsg(`Clarification request persisted and sent to ${selectedAdvice.advisor}.`);
+      setTimeout(() => setToastMsg(null), 3500);
+      if (onAdviceAction) onAdviceAction();
+    } catch (err) {
+      setClarificationError(`Failed to submit clarification request: ${err.message || 'Server error'}`);
+    } finally {
+      setIsSubmittingClarification(false);
     }
   };
 
@@ -325,13 +389,116 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject }) {
               </div>
             )}
 
+            {/* UAT-DECISION-01: Clear next step distinguishing advice acceptance from governance decisions */}
+            {selectedAdvice.status === 'Accepted' && (
+              <div className="p-4 rounded-xl border border-emerald-800/60 bg-emerald-950/30 text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="font-bold text-emerald-300">
+                    Advice Accepted — Governance Decision Pending
+                  </p>
+                  <p className="text-slate-300 text-xs mt-0.5">
+                    Accepting advice records advisor alignment only. Record your formal project governance decision and follow-up actions in Advice &amp; Decisions.
+                  </p>
+                </div>
+                {onNavigateToDecisions && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateToDecisions(selectedAdvice)}
+                    className="px-4 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-bold text-xs cursor-pointer shrink-0 transition-colors"
+                  >
+                    Go to Advice &amp; Decisions →
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* UAT-CLARIFICATION-01: Persisted Clarification Thread */}
+            {clarificationsThread.length > 0 && (
+              <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                <div className="text-[11px] font-mono tracking-wider text-slate-400 uppercase font-semibold flex items-center gap-1.5">
+                  <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Clarification Requests &amp; Advisor Responses ({clarificationsThread.length})</span>
+                </div>
+                <div className="space-y-2.5">
+                  {clarificationsThread.map((c, i) => (
+                    <div key={c.clarification_id || c.id || i} className="p-3.5 rounded-xl bg-[#0c0e12] border border-slate-800 text-xs space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                        <span>Requested {c.created_at ? new Date(c.created_at).toLocaleString('en-GB') : 'Recently'}</span>
+                        <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 uppercase">
+                          {c.status || (c.reply || c.response ? 'REPLIED' : 'OPEN')}
+                        </span>
+                      </div>
+                      <p className="text-slate-200 font-medium">{c.message || c.question || c.notes}</p>
+                      {(c.reply || c.response) && (
+                        <div className="pl-3 border-l-2 border-emerald-500/60 text-emerald-200 space-y-0.5 pt-1">
+                          <span className="text-[10px] font-mono uppercase text-emerald-400 block">
+                            Advisor Reply {c.replied_at ? `· ${new Date(c.replied_at).toLocaleString('en-GB')}` : ''}
+                          </span>
+                          <p>{c.reply || c.response}</p>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* UAT-CLARIFICATION-01: Request Clarification Inline Form */}
+            {isClarificationOpen && (
+              <form onSubmit={handleSubmitClarification} className="p-4 rounded-xl bg-[#0c0e12] border border-amber-500/40 space-y-3 animate-fadeIn">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-amber-300">
+                    Request Clarification from {selectedAdvice.advisor}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsClarificationOpen(false);
+                      setClarificationError(null);
+                    }}
+                    className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                {clarificationError && (
+                  <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-700/60 text-rose-200 text-xs">
+                    {clarificationError}
+                  </div>
+                )}
+                <textarea
+                  rows={3}
+                  value={clarificationMessage}
+                  onChange={(e) => setClarificationMessage(e.target.value)}
+                  placeholder="Specify what requires clarification or additional evidence from the Advisor..."
+                  className="w-full bg-[#141417] border border-slate-700 rounded-lg p-3 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsClarificationOpen(false)}
+                    className="px-4 py-2 rounded-lg border border-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmittingClarification || clarificationMessage.trim().length < 3}
+                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 text-xs font-bold cursor-pointer"
+                  >
+                    {isSubmittingClarification ? 'Sending...' : 'Send Clarification Request'}
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* Action Buttons */}
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => {
-                  setToastMsg(`Clarification request sent to ${selectedAdvice.advisor}`);
-                  setTimeout(() => setToastMsg(null), 2500);
+                  setClarificationError(null);
+                  setIsClarificationOpen((prev) => !prev);
                 }}
                 className="px-6 py-2.5 rounded-xl border border-slate-700 hover:border-slate-600 bg-slate-900/60 hover:bg-slate-800 text-slate-200 font-bold text-xs sm:text-sm transition-colors cursor-pointer"
               >

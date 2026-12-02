@@ -20,6 +20,7 @@ import {
 } from '../services/projectService';
 import { getCurrentUser, logoutUser } from '../services/authService';
 import { getAdvisors, getEligibleAdvisors, selectProjectAdvisor, getProjectMembers } from '../services/advisorService';
+import { getUserNotifications, markNotificationRead, markAllNotificationsRead } from '../services/userService';
 import AdvisorsExpertsView from './AdvisorsExpertsView';
 import RegulatorySupportView from './RegulatorySupportView';
 import ToolsView from './ToolsView';
@@ -100,23 +101,56 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     .slice(0, 2)
     .toUpperCase() || 'PB';
 
-  // Interactive Notifications State
+  // Live User Notifications State (UAT-NOTIFICATION-01)
   const [notificationsList, setNotificationsList] = useState([]);
+  const [notificationsError, setNotificationsError] = useState(null);
+
+  const fetchUserNotifications = async () => {
+    try {
+      setNotificationsError(null);
+      const live = await getUserNotifications();
+      const normalized = (Array.isArray(live) ? live : []).map((n, i) => ({
+        id: n.notification_id || n.id || `notif-${i}`,
+        notification_id: n.notification_id || n.id,
+        text: n.message || n.title || n.text || 'Platform notification',
+        read: Boolean(n.is_read ?? n.read),
+        createdAt: n.created_at || null,
+        tab:
+          n.tab ||
+          (String(n.type || '').toUpperCase().includes('ADVICE')
+            ? 'Advisor Advice'
+            : String(n.type || '').toUpperCase().includes('INVIT')
+            ? 'Advisors / Experts'
+            : null),
+      }));
+      setNotificationsList(normalized);
+    } catch (err) {
+      setNotificationsError(err?.message || 'Unable to load notifications.');
+    }
+  };
+
+  useEffect(() => {
+    fetchUserNotifications();
+  }, [currentUser]);
 
   const unreadCount = notificationsList.filter((n) => !n.read).length;
 
-  const handleNotificationClick = (item) => {
+  const handleNotificationClick = async (item) => {
     setNotificationsList((prev) =>
       prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
     );
+    if (item.notification_id) {
+      markNotificationRead(item.notification_id).catch(() => {});
+    }
     setIsNotificationMenuOpen(false);
     if (item.tab) {
       setActiveTab(item.tab);
     }
   };
 
-  const handleMarkAllRead = () => {
+  const handleMarkAllRead = async () => {
     setNotificationsList((prev) => prev.map((n) => ({ ...n, read: true })));
+    markAllNotificationsRead().catch(() => {});
   };
 
   // Selected Project State for Project Details View
@@ -761,19 +795,23 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
             <button
               type="button"
               onClick={() => {
-                setIsNotificationMenuOpen(!isNotificationMenuOpen);
+                const opening = !isNotificationMenuOpen;
+                setIsNotificationMenuOpen(opening);
                 setIsUserMenuOpen(false);
+                if (opening) fetchUserNotifications();
               }}
               title="Notifications"
               className="p-2 text-slate-400 hover:text-white transition-colors cursor-pointer relative"
             >
               <Bell className="w-5 h-5 text-slate-300" />
               {unreadCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-amber-400 border-2 border-[#16181d] animate-pulse" />
+                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-slate-950 font-extrabold text-[10px] flex items-center justify-center border-2 border-[#16181d]">
+                  {unreadCount}
+                </span>
               )}
             </button>
 
-            {/* Notifications Dropdown Panel (DEF-05) */}
+            {/* Notifications Dropdown Panel (DEF-05 / UAT-NOTIFICATION-01) */}
             {isNotificationMenuOpen && (
               <div className="absolute right-0 mt-3 w-80 sm:w-[350px] rounded-2xl bg-[#16181d] border border-slate-700/80 shadow-2xl overflow-hidden z-50 text-left animate-fadeIn">
                 {/* Panel Header */}
@@ -792,31 +830,51 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
 
                 {/* Notifications List */}
                 <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto">
-                  {notificationsList.map((item) => (
-                    <div
-                      key={item.id}
-                      onClick={() => handleNotificationClick(item)}
-                      className={`px-6 py-4 flex items-center justify-between gap-3 text-sm transition-colors cursor-pointer ${
-                        item.read
-                          ? 'text-slate-400 hover:bg-white/[0.04]'
-                          : 'text-slate-100 font-semibold bg-amber-500/[0.04] hover:bg-amber-500/[0.08]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            item.read ? 'bg-slate-600' : 'bg-amber-400'
-                          }`}
-                        />
-                        <span>{item.text}</span>
-                      </div>
-                      {!item.read && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono">
-                          New
-                        </span>
-                      )}
+                  {notificationsError ? (
+                    <div className="px-6 py-5 text-xs text-rose-300 flex items-center justify-between gap-2">
+                      <span>Unable to load notifications: {notificationsError}</span>
+                      <button type="button" onClick={fetchUserNotifications} className="text-amber-400 underline cursor-pointer shrink-0">
+                        Retry
+                      </button>
                     </div>
-                  ))}
+                  ) : notificationsList.length === 0 ? (
+                    <div className="px-6 py-6 text-center text-xs text-slate-400">
+                      No notifications yet.
+                    </div>
+                  ) : (
+                    notificationsList.map((item) => (
+                      <div
+                        key={item.id}
+                        onClick={() => handleNotificationClick(item)}
+                        className={`px-6 py-4 flex items-center justify-between gap-3 text-sm transition-colors cursor-pointer ${
+                          item.read
+                            ? 'text-slate-400 hover:bg-white/[0.04]'
+                            : 'text-slate-100 font-semibold bg-amber-500/[0.04] hover:bg-amber-500/[0.08]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              item.read ? 'bg-slate-600' : 'bg-amber-400'
+                            }`}
+                          />
+                          <div>
+                            <span className="block">{item.text}</span>
+                            {item.createdAt && (
+                              <span className="text-[10px] font-mono text-slate-500">
+                                {new Date(item.createdAt).toLocaleString('en-GB')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {!item.read && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono shrink-0">
+                            New
+                          </span>
+                        )}
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             )}
@@ -2644,7 +2702,12 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
 
           {/* TAB: ADVISOR ADVICE VIEW (Matching uploaded image media_1791737929366_a3b12230.png) */}
           {activeTab === 'Advisor Advice' && (
-            <AdvisorAdviceView isDarkMode={isDarkMode} activeProject={currentProject} />
+            <AdvisorAdviceView
+              isDarkMode={isDarkMode}
+              activeProject={currentProject}
+              onNavigateToDecisions={() => setActiveTab('Advice & Decisions')}
+              onAdviceAction={fetchUserNotifications}
+            />
           )}
 
           {/* TAB: REGULATORY REQUIREMENTS / REGULATORY SUPPORT VIEW */}

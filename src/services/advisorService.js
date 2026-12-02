@@ -238,20 +238,15 @@ export function removeLocalAdvisorInvitation(advisorEmailOrId) {
 }
 
 /**
- * Cancels an advisor invitation via DELETE /projects/{projectId}/advisor-invitations/{invitationId}
- * Purges local cache only upon verified backend cancellation.
+ * Cancels an advisor invitation via canonical DELETE /projects/{projectId}/advisor-invitations/{invitationId}
+ * (UAT-INVITE-CANCEL-01: Avoids mismatched alternate routes/IDs; propagates errors clearly)
  */
 export async function cancelAdvisorInvitation(projectId, invitationId, advisorEmailOrId = null) {
-  let remoteRes = null;
   if (!projectId || !invitationId) {
     throw new Error('Project ID and invitation ID are required to cancel an invitation.');
   }
 
-  try {
-    remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}`, 'DELETE');
-  } catch (err) {
-    remoteRes = await apiCall(`/advisor-invitations/${invitationId}`, 'DELETE');
-  }
+  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}`, 'DELETE');
 
   // Purge from local persistent storage only after backend cancellation succeeds
   removeLocalAdvisorInvitation(advisorEmailOrId || invitationId);
@@ -608,4 +603,60 @@ export async function updateProjectAdvice(projectId, adviceId, payload) {
   } catch (_) {}
 
   return result || { success: true, advice_id: adviceId, ...payload };
+}
+
+/**
+ * Requests clarification on an advice record:
+ * POST /projects/{projectId}/advice/{adviceId}/clarifications
+ * Propagates backend errors rather than showing a false success toast.
+ */
+export async function requestAdviceClarification(projectId, adviceId, payload) {
+  if (!projectId || !adviceId) {
+    throw new Error('Project ID and backend advice ID are required to request clarification.');
+  }
+  const message = (payload?.message || payload?.question || '').trim();
+  if (message.length < 3) {
+    throw new Error('Please enter a clarification question (minimum 3 characters).');
+  }
+  return await apiCall(`/projects/${projectId}/advice/${adviceId}/clarifications`, 'POST', {
+    message,
+    question: message,
+    notes: message,
+  });
+}
+
+/**
+ * Fetches clarification thread for an advice record:
+ * GET /projects/{projectId}/advice/{adviceId}/clarifications
+ */
+export async function getAdviceClarifications(projectId, adviceId) {
+  if (!projectId || !adviceId) return [];
+  const data = await apiCall(`/projects/${projectId}/advice/${adviceId}/clarifications`, 'GET');
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.clarifications)) return data.clarifications;
+  if (Array.isArray(data?.items)) return data.items;
+  return [];
+}
+
+/**
+ * Submits an Advisor reply to a clarification request:
+ * POST /projects/{projectId}/advice/{adviceId}/clarifications/{clarificationId}/reply
+ */
+export async function replyToAdviceClarification(projectId, adviceId, clarificationId, payload) {
+  if (!projectId || !adviceId || !clarificationId) {
+    throw new Error('Project ID, advice ID, and clarification ID are required to reply.');
+  }
+  const replyText = (payload?.reply || payload?.message || payload?.response || '').trim();
+  if (replyText.length < 3) {
+    throw new Error('Please enter a clarification response (minimum 3 characters).');
+  }
+  return await apiCall(
+    `/projects/${projectId}/advice/${adviceId}/clarifications/${clarificationId}/reply`,
+    'POST',
+    {
+      reply: replyText,
+      response: replyText,
+      message: replyText,
+    }
+  );
 }

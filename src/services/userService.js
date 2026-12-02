@@ -50,14 +50,28 @@ export async function updateNotificationPreferences(preferences) {
 }
 
 /**
- * Retrieves real user notifications from the backend
- * GET /users/me/notifications
+ * Retrieves real user notifications from the backend: GET /users/me/notifications
+ * Propagates API errors so UI distinguishes a failed fetch from an empty list.
  */
 export async function getUserNotifications() {
-  try {
-    const data = await apiCall('/users/me/notifications', 'GET');
-    return Array.isArray(data) ? data : [];
-  } catch (err) {
-    return [];
-  }
+  const data = await apiCall('/users/me/notifications', 'GET');
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.notifications)) return data.notifications;
+  if (Array.isArray(data?.items)) return data.items;
+  return [];
+}
+
+/**
+ * Marks a single notification as read: PATCH /users/me/notifications/{notificationId}/read
+ */
+export async function markNotificationRead(notificationId) {
+  if (!notificationId) return null;
+  return await apiCall(`/users/me/notifications/${notificationId}/read`, 'PATCH');
+}
+
+/**
+ * Marks all user notifications as read: POST /users/me/notifications/read-all
+ */
+export async function markAllNotificationsRead() {
+  return await apiCall('/users/me/notifications/read-all', 'POST');
 }

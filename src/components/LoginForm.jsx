@@ -928,10 +928,10 @@ export default function LoginForm({ isDarkMode = true }) {
                   />
                 </div>
 
-                {/* Role (DEF-01: Builder, Advisor, or Administrator) */}
+                {/* Public Signup Role (UAT-AUTH-ADMIN-02: Administrator cannot be self-registered) */}
                 <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-slate-300">
-                    Prototype assigned account role / Assigned role
+                    Assigned account role
                   </label>
                   <select
                     value={signupRole}
@@ -940,13 +940,12 @@ export default function LoginForm({ isDarkMode = true }) {
                   >
                     <option value="Advisor">Advisor</option>
                     <option value="Builder">Builder / Project Owner</option>
-                    <option value="Administrator">Administrator</option>
                   </select>
                 </div>
 
                 {/* Information hint box */}
                 <div className="p-3.5 rounded-xl border border-slate-800 bg-[#121214] text-xs text-slate-400 font-medium">
-                  Registration validates credentials against system records before provisioning your workspace.
+                  Create a Builder or Advisor account to enter your workspace. Platform Administrator accounts are provisioned internally.
                 </div>
 
                 {/* Create account primary button */}

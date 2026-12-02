@@ -47,20 +47,17 @@ export default function ToolsView({
   const [toolsList, setToolsList] = useState([]);
   const [projectTools, setProjectTools] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [toolsError, setToolsError] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
 
-  // Active Project Context
+  // Active Project Context (never substitute a fake 'default-project' ID)
   const effectiveProject =
     activeProject ||
-    (projects && projects.length > 0 ? projects[0] : null) || {
-      id: 'default-project',
-      project_id: 'default-project',
-      name: 'Default FCC Project',
-      status: 'ACTIVE',
-    };
+    (projects && projects.length > 0 ? projects[0] : null) ||
+    null;
 
-  const currentProjectId = effectiveProject.id || effectiveProject.project_id || 'default-project';
-  const isProjectDisabled = (effectiveProject.status || '').toUpperCase() === 'DISABLED';
+  const currentProjectId = effectiveProject ? (effectiveProject.id || effectiveProject.project_id || effectiveProject.project_code) : null;
+  const isProjectDisabled = (effectiveProject?.status || '').toUpperCase() === 'DISABLED';
   const userEmail = currentUser?.email || 'builder@finregtech.io';
 
   // -------------------------------------------------------------
@@ -68,15 +65,19 @@ export default function ToolsView({
   // -------------------------------------------------------------
   const loadCatalogueAndProjectTools = async () => {
     setIsLoading(true);
+    setToolsError(null);
     try {
       const [allCatalogue, usedTools] = await Promise.all([
         getTools(),
-        getProjectTools(currentProjectId),
+        currentProjectId ? getProjectTools(currentProjectId) : Promise.resolve([]),
       ]);
-      setToolsList(allCatalogue);
-      setProjectTools(usedTools);
+      setToolsList(Array.isArray(allCatalogue) ? allCatalogue : []);
+      setProjectTools(Array.isArray(usedTools) ? usedTools : []);
     } catch (err) {
       console.warn('[ToolsView] Error loading tools data:', err);
+      setToolsError(err?.message || 'Failed to load tools from backend.');
+      setToolsList([]);
+      setProjectTools([]);
     } finally {
       setIsLoading(false);
     }
@@ -167,37 +168,51 @@ export default function ToolsView({
   };
 
   const handleAddToolToProject = async (tool, customNotes = '') => {
+    if (!currentProjectId) {
+      showToast('Please select or create an active project before adding a tool.');
+      return;
+    }
     if (isProjectDisabled) {
       showToast('Action blocked: This project is disabled and locked in read-only mode.');
       return;
     }
     const targetToolId = tool.id || tool.tool_id;
+    setToolsError(null);
     try {
       await addProjectTool(currentProjectId, targetToolId, userEmail, customNotes);
       const updated = await getProjectTools(currentProjectId);
-      setProjectTools(updated);
-      showToast(`Tool "${tool.name}" added to ${effectiveProject.name}!`);
+      setProjectTools(Array.isArray(updated) ? updated : []);
+      showToast(`Tool "${tool.name}" recorded for ${effectiveProject?.name || currentProjectId}!`);
       setToolNotesInput('');
     } catch (err) {
       console.warn('[ToolsView] Failed to add tool to project:', err);
-      showToast(`Error adding "${tool.name}" to project.`);
+      const msg = err?.message || 'Backend API error';
+      setToolsError(`Failed to record "${tool.name}" for project ${currentProjectId}: ${msg}`);
+      showToast(`Error adding "${tool.name}": ${msg}`);
     }
   };
 
   const handleRemoveToolFromProject = async (tool) => {
+    if (!currentProjectId) {
+      showToast('Please select an active project before removing a tool.');
+      return;
+    }
     if (isProjectDisabled) {
       showToast('Action blocked: This project is disabled and locked in read-only mode.');
       return;
     }
     const targetToolId = tool.id || tool.tool_id;
+    setToolsError(null);
     try {
       await removeProjectTool(currentProjectId, targetToolId, userEmail);
       const updated = await getProjectTools(currentProjectId);
-      setProjectTools(updated);
-      showToast(`Tool "${tool.name}" removed from ${effectiveProject.name}.`);
+      setProjectTools(Array.isArray(updated) ? updated : []);
+      showToast(`Tool "${tool.name}" removed from ${effectiveProject?.name || currentProjectId}.`);
     } catch (err) {
       console.warn('[ToolsView] Failed to remove tool from project:', err);
-      showToast(`Error removing "${tool.name}" from project.`);
+      const msg = err?.message || 'Backend API error';
+      setToolsError(`Failed to remove "${tool.name}": ${msg}`);
+      showToast(`Error removing "${tool.name}": ${msg}`);
     }
   };
 
@@ -427,7 +442,7 @@ export default function ToolsView({
                   PROJECT RECORDING FOR:
                 </span>
                 <h4 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2 mt-0.5">
-                  <span>{effectiveProject.name}</span>
+                  <span>{effectiveProject?.name || 'No project selected'}</span>
                   {isCurrentlyUsed && (
                     <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
                       <Check className="w-3 h-3" /> Recorded in Project
@@ -463,12 +478,12 @@ export default function ToolsView({
                   </button>
                   <button
                     type="button"
-                    disabled={isProjectDisabled}
+                    disabled={isProjectDisabled || !currentProjectId}
                     onClick={() => handleAddToolToProject(selectedTool, toolNotesInput)}
                     className="px-5 py-2 text-xs font-extrabold rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 flex items-center gap-1.5 cursor-pointer shadow-md transition-transform hover:scale-[1.01]"
                   >
                     <Plus className="w-4 h-4" />
-                    <span>Add to {effectiveProject.name}</span>
+                    <span>Add to {effectiveProject?.name || 'Project'}</span>
                   </button>
                 </div>
               </div>
@@ -548,9 +563,13 @@ export default function ToolsView({
             </span>
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                {effectiveProject.name}
+                {effectiveProject?.name || 'No active project selected'}
               </span>
-              {isProjectDisabled ? (
+              {!currentProjectId ? (
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                  Select a Project
+                </span>
+              ) : isProjectDisabled ? (
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/10 text-rose-500 border border-rose-500/20">
                   Disabled
                 </span>
@@ -570,17 +589,17 @@ export default function ToolsView({
               Switch Project:
             </label>
             <select
-              value={currentProjectId}
+              value={currentProjectId || ''}
               onChange={(e) => {
                 const found = projects.find(
-                  (p) => String(p.id || p.project_id) === String(e.target.value)
+                  (p) => String(p.id || p.project_id || p.project_code) === String(e.target.value)
                 );
                 if (found) onSelectProject(found);
               }}
               className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
             >
               {projects.map((p) => {
-                const pid = p.id || p.project_id;
+                const pid = p.id || p.project_id || p.project_code;
                 return (
                   <option key={pid} value={pid}>
                     {p.name}
@@ -591,6 +610,26 @@ export default function ToolsView({
           </div>
         )}
       </div>
+
+      {/* API Error Banner */}
+      {toolsError && (
+        <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-rose-300">Tools Service Error</p>
+              <p className="text-slate-300 text-xs mt-0.5">{toolsError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadCatalogueAndProjectTools}
+            className="text-xs text-amber-300 hover:text-white cursor-pointer px-2.5 py-1 rounded border border-amber-700/60"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Sub-Tabs Row: All Tools | My Used Tools */}
       <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-6 pt-2">
@@ -731,7 +770,7 @@ export default function ToolsView({
             {activeSubTab === 'My Used Tools' ? (
               <div>
                 <h3 className="text-base font-bold text-slate-300">
-                  No tools currently recorded for {effectiveProject.name}
+                  No tools currently recorded for {effectiveProject?.name || 'the selected project'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
                   Browse the &quot;All Tools&quot; tab to explore vetted compliance software and record the ones your project uses.
@@ -867,8 +906,8 @@ export default function ToolsView({
                   ) : (
                     <button
                       type="button"
-                      disabled={isProjectDisabled}
-                      title={`Add tool to ${effectiveProject.name}`}
+                      disabled={isProjectDisabled || !currentProjectId}
+                      title={currentProjectId ? `Add tool to ${effectiveProject?.name || currentProjectId}` : 'Select a project first'}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleAddToolToProject(tool);

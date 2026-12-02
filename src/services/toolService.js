@@ -210,23 +210,13 @@ function normalizeToolRecord(tool) {
 }
 
 /**
- * Fetches the catalogue of trusted tools.
- * Connects to GET /api/v1/tools with fallback to curated baseline catalogue.
+ * Fetches the catalogue of trusted tools strictly from GET /tools
+ * (BASE_URL already includes /api/v1 — avoids duplicated /api/v1/api/v1 prefix)
  */
 export async function getTools(filters = {}) {
-  let catalogue = [];
-  try {
-    const data = await apiCall('/api/v1/tools', 'GET');
-    if (Array.isArray(data) && data.length > 0) {
-      catalogue = data.map(normalizeToolRecord);
-    }
-  } catch (err) {
-    // Graceful fallback to curated directory
-  }
-
-  if (catalogue.length === 0) {
-    catalogue = DEFAULT_CURATED_TOOLS.map(normalizeToolRecord);
-  }
+  const data = await apiCall('/tools', 'GET');
+  const rawList = Array.isArray(data) ? data : (Array.isArray(data?.tools) ? data.tools : []);
+  const catalogue = rawList.map(normalizeToolRecord);
 
   // Client-side filtering if filters are provided
   return catalogue.filter((tool) => {
@@ -255,169 +245,91 @@ export async function getTools(filters = {}) {
 }
 
 /**
- * Fetches a single tool record by its tool_id
+ * Fetches a single tool record by its tool_id via GET /tools/{toolId}
  */
 export async function getToolById(toolId) {
-  try {
-    const data = await apiCall(`/api/v1/tools/${toolId}`, 'GET');
-    if (data && data.id) return normalizeToolRecord(data);
-  } catch (err) {}
-
-  const local = DEFAULT_CURATED_TOOLS.find((t) => t.id === toolId);
-  return local ? normalizeToolRecord(local) : null;
+  const data = await apiCall(`/tools/${toolId}`, 'GET');
+  return data ? normalizeToolRecord(data) : null;
 }
 
 /**
- * Retrieves local project tool associations from localStorage
- */
-function getLocalProjectAssociations() {
-  try {
-    const raw = localStorage.getItem(PROJECT_TOOLS_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-/**
- * Saves project tool associations to localStorage
- */
-function saveLocalProjectAssociations(associations) {
-  try {
-    localStorage.setItem(PROJECT_TOOLS_STORAGE_KEY, JSON.stringify(associations));
-  } catch (e) {}
-}
-
-/**
- * Fetches tools associated with a specific project.
- * Connects to GET /api/v1/projects/{project_id}/tools with fallback to localStorage.
+ * Fetches tools associated with a specific project strictly from GET /projects/{projectId}/tools
  */
 export async function getProjectTools(projectId) {
   if (!projectId) return [];
 
-  let associations = [];
-  try {
-    const data = await apiCall(`/api/v1/projects/${projectId}/tools`, 'GET');
-    if (Array.isArray(data)) {
-      associations = data;
-    }
-  } catch (err) {}
+  const data = await apiCall(`/projects/${projectId}/tools`, 'GET');
+  const associations = Array.isArray(data) ? data : (Array.isArray(data?.tools) ? data.tools : []);
 
-  if (associations.length === 0) {
-    const local = getLocalProjectAssociations();
-    associations = local.filter(
-      (a) => String(a.project_id) === String(projectId) && a.status === 'ACTIVE'
-    );
-  }
-
-  // Enrich associations with the full catalogue tool metadata
   const allTools = DEFAULT_CURATED_TOOLS.map(normalizeToolRecord);
   return associations.map((assoc) => {
-    const matchedTool = allTools.find((t) => t.id === assoc.tool_id) || {};
-    return {
+    const tid = assoc.tool_id || assoc.id;
+    const matchedTool = allTools.find((t) => t.id === tid) || {};
+    return normalizeToolRecord({
       ...matchedTool,
       ...assoc,
-      association_id: assoc.id || assoc.association_id,
-      project_id: assoc.project_id,
-      tool_id: assoc.tool_id,
+      id: tid,
+      association_id: assoc.association_id || assoc.id,
+      project_id: assoc.project_id || projectId,
+      tool_id: tid,
       added_by: assoc.added_by || 'Current Builder',
-      added_at: assoc.added_at || new Date().toISOString(),
+      added_at: assoc.added_at || assoc.created_at || new Date().toISOString(),
       notes: assoc.notes || '',
       isUsed: true,
-    };
-  });
-}
-
-/**
- * Associates a catalogue tool with a project ("Add to My Used Tools").
- * Connects to POST /api/v1/projects/{project_id}/tools with fallback to localStorage.
- */
-export async function addProjectTool(projectId, toolId, userEmail = 'builder@example.com', notes = '') {
-  if (!projectId || !toolId) {
-    throw new Error('Project ID and Tool ID are required.');
-  }
-
-  let result = null;
-  try {
-    result = await apiCall(`/api/v1/projects/${projectId}/tools`, 'POST', {
-      tool_id: toolId,
-      notes,
     });
-  } catch (err) {}
-
-  // Fallback / update local vault
-  const local = getLocalProjectAssociations();
-  const existingIdx = local.findIndex(
-    (a) => String(a.project_id) === String(projectId) && a.tool_id === toolId
-  );
-
-  const newAssoc = {
-    id: `assoc-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-    project_id: projectId,
-    tool_id: toolId,
-    added_by: userEmail,
-    added_at: new Date().toISOString(),
-    notes: notes || '',
-    status: 'ACTIVE',
-  };
-
-  if (existingIdx >= 0) {
-    local[existingIdx].status = 'ACTIVE';
-    local[existingIdx].added_at = new Date().toISOString();
-    if (notes) local[existingIdx].notes = notes;
-  } else {
-    local.push(newAssoc);
-  }
-  saveLocalProjectAssociations(local);
-
-  // Log immutable audit event (DEF-31 & PDF Requirement 11)
-  recordAdminAuditLog({
-    action: 'PROJECT_TOOL_ADDED',
-    event_type: 'Project Tool Association',
-    actor_email: userEmail,
-    affectedResource: `Project ${projectId} / Tool ${toolId}`,
-    details: `Tool "${toolId}" added to project "${projectId}" under My Used Tools.`,
-    status: 'SUCCESS',
   });
-
-  return result || newAssoc;
 }
 
 /**
- * Removes a tool association from a project.
- * Connects to DELETE /api/v1/projects/{project_id}/tools/{tool_id} with fallback to localStorage.
- * IMPORTANT: This removes the project association only; it does not delete the catalogue tool.
+ * Associates a catalogue tool with a project via POST /projects/{projectId}/tools
+ * Throws API errors cleanly rather than faking local success.
  */
-export async function removeProjectTool(projectId, toolId, userEmail = 'builder@example.com') {
+export async function addProjectTool(projectId, toolId, userEmail = '', notes = '') {
   if (!projectId || !toolId) {
     throw new Error('Project ID and Tool ID are required.');
   }
 
-  try {
-    await apiCall(`/api/v1/projects/${projectId}/tools/${toolId}`, 'DELETE');
-  } catch (err) {}
-
-  // Update local vault
-  const local = getLocalProjectAssociations();
-  const updated = local.map((a) => {
-    if (String(a.project_id) === String(projectId) && a.tool_id === toolId) {
-      return { ...a, status: 'REMOVED', removed_at: new Date().toISOString() };
-    }
-    return a;
-  });
-  saveLocalProjectAssociations(updated);
-
-  // Log immutable audit event
-  recordAdminAuditLog({
-    action: 'PROJECT_TOOL_REMOVED',
-    event_type: 'Project Tool Association',
-    actor_email: userEmail,
-    affectedResource: `Project ${projectId} / Tool ${toolId}`,
-    details: `Tool "${toolId}" removed from project "${projectId}" tool roster.`,
-    status: 'SUCCESS',
+  const result = await apiCall(`/projects/${projectId}/tools`, 'POST', {
+    tool_id: toolId,
+    notes: notes || undefined,
   });
 
-  return { success: true, project_id: projectId, tool_id: toolId };
+  if (recordAdminAuditLog) {
+    recordAdminAuditLog({
+      action: 'PROJECT_TOOL_ADDED',
+      event_type: 'Project Tool Association',
+      actor_email: userEmail,
+      affectedResource: `Project ${projectId} / Tool ${toolId}`,
+      details: `Tool "${toolId}" recorded for project "${projectId}" under My Used Tools.`,
+      status: 'SUCCESS',
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Removes a tool association from a project via DELETE /projects/{projectId}/tools/{toolId}
+ */
+export async function removeProjectTool(projectId, toolId, userEmail = '') {
+  if (!projectId || !toolId) {
+    throw new Error('Project ID and Tool ID are required.');
+  }
+
+  const result = await apiCall(`/projects/${projectId}/tools/${toolId}`, 'DELETE');
+
+  if (recordAdminAuditLog) {
+    recordAdminAuditLog({
+      action: 'PROJECT_TOOL_REMOVED',
+      event_type: 'Project Tool Association',
+      actor_email: userEmail,
+      affectedResource: `Project ${projectId} / Tool ${toolId}`,
+      details: `Tool "${toolId}" removed from project "${projectId}" tool roster.`,
+      status: 'SUCCESS',
+    });
+  }
+
+  return result || { success: true, project_id: projectId, tool_id: toolId };
 }
 
 /**
