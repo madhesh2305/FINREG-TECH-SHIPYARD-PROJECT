@@ -14,11 +14,14 @@ from rag.retrieval.retriever import RegulatoryRetriever
 from rag.retrieval.vector_store import ChromaVectorStore
 from rag.retrieval.embeddings import EmbeddingManager
 from rag.conflict.conflict_detector import ConflictDetector
+from rag.pipeline.human_review_store import HumanReviewStore
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 _grounded_generator_instance: Optional[GroundedGenerator] = None
+_tenant_vector_store_instance: Optional[ChromaVectorStore] = None
+_human_review_store_instance: Optional[HumanReviewStore] = None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -81,19 +84,52 @@ def get_configured_vector_store() -> ChromaVectorStore:
         return ChromaVectorStore(persist_dir=persist_dir, collection_name=collection_name)
 
 
+def get_tenant_vector_store() -> ChromaVectorStore:
+    """Retrieve or initialize the dedicated persistent ChromaVectorStore for tenant documents."""
+    global _tenant_vector_store_instance
+    if _tenant_vector_store_instance is None:
+        raw_path = getattr(settings, "tenant_chroma_persist_dir", "data/tenant_chroma_db")
+        persist_dir = _resolve_db_path(raw_path)
+        collection_name = getattr(settings, "tenant_chroma_collection_name", "tenant_project_documents")
+        _tenant_vector_store_instance = ChromaVectorStore(
+            persist_dir=persist_dir,
+            collection_name=collection_name,
+        )
+    return _tenant_vector_store_instance
+
+
+def get_human_review_store() -> HumanReviewStore:
+    """Retrieve or initialize the persistent SQLite HumanReviewStore singleton."""
+    global _human_review_store_instance
+    if _human_review_store_instance is None:
+        raw_path = getattr(settings, "human_review_db_path", "data/human_review_queue.sqlite3")
+        db_path = _resolve_db_path(raw_path)
+        _human_review_store_instance = HumanReviewStore(db_path=db_path)
+    return _human_review_store_instance
+
+
+def reset_human_review_store() -> None:
+    """Reset cached HumanReviewStore singleton (used when reconfiguring paths in tests)."""
+    global _human_review_store_instance
+    _human_review_store_instance = None
+
+
 def get_grounded_generator() -> GroundedGenerator:
     """Retrieve or initialize the shared singleton GroundedGenerator instance.
 
-    Reuses singletons for ChromaVectorStore, EmbeddingManager, and ConflictDetector.
+    Reuses singletons for ChromaVectorStore (shared public + isolated tenant),
+    EmbeddingManager, and ConflictDetector.
     """
     global _grounded_generator_instance
     if _grounded_generator_instance is None:
         logger.info("Initializing shared GroundedGenerator and RAG components...")
         embedding_mgr = EmbeddingManager(model_name=settings.embedding_model_name)
         vector_store = get_configured_vector_store()
+        tenant_store = get_tenant_vector_store()
         retriever = RegulatoryRetriever(
             embedding_manager=embedding_mgr,
             vector_store=vector_store,
+            tenant_vector_store=tenant_store,
         )
         conflict_detector = ConflictDetector()
         _grounded_generator_instance = GroundedGenerator(
@@ -101,17 +137,19 @@ def get_grounded_generator() -> GroundedGenerator:
             conflict_detector=conflict_detector,
         )
         logger.info(
-            "Shared GroundedGenerator initialized successfully with collection '%s' at '%s'.",
+            "Shared GroundedGenerator initialized successfully with public collection '%s' and tenant collection '%s'.",
             vector_store.collection_name,
-            vector_store.persist_dir,
+            tenant_store.collection_name,
         )
     return _grounded_generator_instance
 
 
 def reset_grounded_generator() -> None:
-    """Reset the shared GroundedGenerator instance for cache busting or re-configuration."""
-    global _grounded_generator_instance
+    """Reset shared singletons for cache busting or re-configuration."""
+    global _grounded_generator_instance, _tenant_vector_store_instance, _human_review_store_instance
     _grounded_generator_instance = None
+    _tenant_vector_store_instance = None
+    _human_review_store_instance = None
 
 
 def check_chromadb_connectivity() -> bool:

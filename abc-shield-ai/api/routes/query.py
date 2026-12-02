@@ -5,9 +5,10 @@ import uuid
 import logging
 
 from api.models.query import QueryRequest
-from api.dependencies import get_grounded_generator
+from api.dependencies import get_grounded_generator, get_human_review_store
 from rag.generation.grounded_generator import GroundedGenerator
 from rag.output.structured_response import StructuredAIResponse
+from rag.pipeline.human_review_store import HumanReviewPersistenceError, HumanReviewStore
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ router = APIRouter(prefix="/api/v1", tags=["Regulatory Intelligence"])
 def execute_query(
     request: QueryRequest,
     generator: GroundedGenerator = Depends(get_grounded_generator),
+    human_review_store: HumanReviewStore = Depends(get_human_review_store),
 ) -> StructuredAIResponse:
     """Execute the existing RAG pipeline and return the unified StructuredAIResponse."""
     request_id = request.id.strip() if request.id and request.id.strip() else f"REQ-{uuid.uuid4()}"
@@ -79,11 +81,15 @@ def execute_query(
     project_id = request.project_id.strip() if request.project_id and request.project_id.strip() else None
 
     jurisdiction = None
+    tenant_id = None
     filter_approved_only = False
     if request.context and isinstance(request.context, dict):
         raw_jur = request.context.get("jurisdiction")
         if raw_jur and isinstance(raw_jur, str) and raw_jur.strip():
             jurisdiction = raw_jur.strip()
+        raw_tid = request.context.get("tenant_id")
+        if raw_tid and isinstance(raw_tid, str) and raw_tid.strip():
+            tenant_id = raw_tid.strip()
         raw_approved = request.context.get("filter_approved_only")
         if raw_approved is None:
             raw_approved = request.context.get("approved_only")
@@ -110,6 +116,34 @@ def execute_query(
             raise_exceptions=True,
         )
         response: StructuredAIResponse = result.response
+        if response.metadata.requires_human_review:
+            try:
+                store = (
+                    human_review_store
+                    if hasattr(human_review_store, "enqueue_from_response")
+                    else get_human_review_store()
+                )
+                persisted = store.enqueue_from_response(
+                    response=response,
+                    project_id=project_id,
+                    external_status=result.external_status,
+                    tenant_id=tenant_id,
+                )
+                if persisted is not None:
+                    logger.info(
+                        "Persisted Human Review Queue item '%s' for request [%s] (project_id=%s, status=%s, occurrences=%d)",
+                        persisted.review_id,
+                        request_id,
+                        persisted.project_id,
+                        persisted.status,
+                        persisted.occurrence_count,
+                    )
+            except HumanReviewPersistenceError as hr_exc:
+                logger.error(
+                    "Human Review Queue persistence failed for request [%s]: %s",
+                    request_id,
+                    hr_exc,
+                )
         logger.info(
             "Query [%s] completed with status: %s (grounded=%s, citations=%d, conflicts=%d, workflow_status=%s)",
             request_id,

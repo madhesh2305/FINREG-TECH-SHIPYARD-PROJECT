@@ -104,6 +104,7 @@ class GroundedGenerator:
         evidence_chunks: Optional[List[RetrievalResult]] = None,
         project_id: Optional[str] = None,
         tenant_only: bool = False,
+        tenant_id: Optional[str] = None,
     ) -> GroundedResponse:
         """Execute grounded generation for a natural-language regulatory query.
 
@@ -133,14 +134,17 @@ class GroundedGenerator:
 
         # 1. Retrieve evidence chunks from vector database if not pre-supplied
         if evidence_chunks is None:
-            evidence_chunks = self.retriever.retrieve(
-                query=clean_query,
-                top_k=top_k,
-                jurisdiction=jurisdiction,
-                filter_approved_only=filter_approved_only,
-                project_id=project_id,
-                tenant_only=tenant_only,
-            )
+            retrieve_kwargs = {
+                "query": clean_query,
+                "top_k": top_k,
+                "jurisdiction": jurisdiction,
+                "filter_approved_only": filter_approved_only,
+                "project_id": project_id,
+                "tenant_only": tenant_only,
+            }
+            if tenant_id is not None:
+                retrieve_kwargs["tenant_id"] = tenant_id
+            evidence_chunks = self.retriever.retrieve(**retrieve_kwargs)
 
         # 2. Safety Rule: Handle empty retrieval WITHOUT calling the LLM
         if not evidence_chunks:
@@ -151,9 +155,29 @@ class GroundedGenerator:
                 is_grounded=False,
                 filter_approved_only=filter_approved_only,
             )
+            if tenant_only and project_id and project_id.strip():
+                clean_pid = project_id.strip()
+                answer_text = (
+                    f"The available tenant evidence is insufficient to answer this question. "
+                    f"Project '{clean_pid}' currently has no indexed tenant-specific documents "
+                    "(public shared regulatory records are excluded under tenant-only scope)."
+                )
+                gap.message = (
+                    f"Zero tenant-specific chunks indexed/retrieved for project '{clean_pid}' "
+                    "under tenant_only=True."
+                )
+                gap.user_safe_message = (
+                    f"No tenant-specific documents are currently indexed for project '{clean_pid}'. "
+                    "Public regulatory records were excluded under tenant-only retrieval."
+                )
+            else:
+                answer_text = (
+                    "The available regulatory evidence is insufficient to answer this question. "
+                    "No matching regulatory records were found."
+                )
             return GroundedResponse(
                 query=clean_query,
-                answer="The available regulatory evidence is insufficient to answer this question. No matching regulatory records were found.",
+                answer=answer_text,
                 evidence_used=[],
                 confidence_status="INSUFFICIENT_EVIDENCE",
                 grounded=False,
@@ -338,6 +362,7 @@ class GroundedGenerator:
         project_id: Optional[str] = None,
         evidence_chunks: Optional[List[RetrievalResult]] = None,
         tenant_only: bool = False,
+        tenant_id: Optional[str] = None,
     ):
         """Execute grounded generation and assemble the unified Task 9 StructuredAIResponse contract.
 
@@ -356,14 +381,17 @@ class GroundedGenerator:
 
         # Single retrieval step if not pre-supplied
         if evidence_chunks is None:
-            evidence_chunks = self.retriever.retrieve(
-                query=clean_query,
-                top_k=top_k,
-                jurisdiction=jurisdiction,
-                filter_approved_only=filter_approved_only,
-                project_id=project_id,
-                tenant_only=tenant_only,
-            )
+            retrieve_kwargs = {
+                "query": clean_query,
+                "top_k": top_k,
+                "jurisdiction": jurisdiction,
+                "filter_approved_only": filter_approved_only,
+                "project_id": project_id,
+                "tenant_only": tenant_only,
+            }
+            if tenant_id is not None:
+                retrieve_kwargs["tenant_id"] = tenant_id
+            evidence_chunks = self.retriever.retrieve(**retrieve_kwargs)
 
         # Generate response using retrieved chunks
         grounded_resp = self.generate_response(
@@ -374,6 +402,7 @@ class GroundedGenerator:
             evidence_chunks=evidence_chunks,
             project_id=project_id,
             tenant_only=tenant_only,
+            tenant_id=tenant_id,
         )
 
         # Assemble unified machine-readable response

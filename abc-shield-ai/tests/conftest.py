@@ -36,6 +36,26 @@ CANONICAL_CORPUS_MODULES = {
 }
 
 
+@pytest.fixture(autouse=True, scope="session")
+def isolate_runtime_stores(tmp_path_factory):
+    """Isolate tenant ChromaDB and Human Review SQLite store paths during pytest execution."""
+    orig_tenant_dir = getattr(settings, "tenant_chroma_persist_dir", None)
+    orig_hrq_db = getattr(settings, "human_review_db_path", None)
+
+    temp_root = tmp_path_factory.mktemp("abc_shield_runtime")
+    settings.tenant_chroma_persist_dir = temp_root / "tenant_chroma_db"
+    settings.human_review_db_path = temp_root / "human_review_queue.sqlite3"
+    reset_grounded_generator()
+
+    yield
+
+    if orig_tenant_dir is not None:
+        settings.tenant_chroma_persist_dir = orig_tenant_dir
+    if orig_hrq_db is not None:
+        settings.human_review_db_path = orig_hrq_db
+    reset_grounded_generator()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def configure_test_corpus_mode_module(request):
     """Module-level isolation ensuring generator and settings align before module fixtures run."""

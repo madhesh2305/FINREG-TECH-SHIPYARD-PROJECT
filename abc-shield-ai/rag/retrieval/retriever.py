@@ -39,6 +39,8 @@ class RetrievalResult(BaseModel):
     similarity_score: float = Field(..., description="Cosine similarity score (0.0 to 1.0)")
     distance: float = Field(..., description="Cosine distance metric")
     project_id: Optional[str] = Field(None, description="Project or tenant identifier")
+    tenant_id: Optional[str] = Field(None, description="Explicit tenant identifier when attached")
+    corpus_source: str = Field("PUBLIC_SHARED", description="Corpus origin: 'PUBLIC_SHARED' or 'TENANT_PRIVATE'")
 
 
 class RegulatoryRetriever:
@@ -48,15 +50,18 @@ class RegulatoryRetriever:
         self,
         embedding_manager: Optional[EmbeddingManager] = None,
         vector_store: Optional[ChromaVectorStore] = None,
+        tenant_vector_store: Optional[ChromaVectorStore] = None,
     ):
         self.embedding_manager = embedding_manager or EmbeddingManager()
         self.vector_store = vector_store or ChromaVectorStore()
+        self.tenant_vector_store = tenant_vector_store
 
     def _build_where_filter(
         self,
         filter_approved_only: bool = False,
         jurisdiction: Optional[str] = None,
         project_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Build a ChromaDB metadata where filter from explicit filter arguments."""
         where_clauses = []
@@ -72,6 +77,8 @@ class RegulatoryRetriever:
                 where_clauses.append({"jurisdiction": jur_req})
         if project_id and project_id.strip():
             where_clauses.append({"project_id": project_id.strip()})
+        if tenant_id and tenant_id.strip():
+            where_clauses.append({"tenant_id": tenant_id.strip()})
 
         if len(where_clauses) == 1:
             return where_clauses[0]
@@ -85,6 +92,9 @@ class RegulatoryRetriever:
         results: List[RetrievalResult] = []
         for r in raw_results:
             meta = r.get("metadata", {})
+            pid = meta.get("project_id") or None
+            tid = meta.get("tenant_id") or None
+            corpus_source = "TENANT_PRIVATE" if pid else "PUBLIC_SHARED"
             results.append(
                 RetrievalResult(
                     chunk_id=r["chunk_id"],
@@ -108,7 +118,9 @@ class RegulatoryRetriever:
                     source_type=meta.get("source_type") or None,
                     similarity_score=r.get("similarity_score", 0.0),
                     distance=r.get("distance", 0.0),
-                    project_id=meta.get("project_id") or None,
+                    project_id=pid,
+                    tenant_id=tid,
+                    corpus_source=corpus_source,
                 )
             )
         return results
@@ -140,6 +152,7 @@ class RegulatoryRetriever:
         jurisdiction: Optional[str] = None,
         project_id: Optional[str] = None,
         tenant_only: bool = False,
+        tenant_id: Optional[str] = None,
     ) -> List[RetrievalResult]:
         """Retrieve the most relevant regulatory chunks for a query.
 
@@ -173,15 +186,18 @@ class RegulatoryRetriever:
         query_embedding = self.embedding_manager.embed_text(clean_query)
         pool_k = max(safe_top_k * 4, 25)
         clean_pid = project_id.strip() if project_id and project_id.strip() else None
+        clean_tid = tenant_id.strip() if tenant_id and tenant_id.strip() else None
 
         if clean_pid:
             # 2a. Retrieve project-owned tenant documents strictly matching clean_pid
+            tenant_store = self.tenant_vector_store or self.vector_store
             tenant_where = self._build_where_filter(
                 filter_approved_only=filter_approved_only,
                 jurisdiction=jurisdiction,
                 project_id=clean_pid,
+                tenant_id=clean_tid,
             )
-            tenant_raw = self.vector_store.query(
+            tenant_raw = tenant_store.query(
                 query_embedding=query_embedding,
                 top_k=pool_k,
                 where=tenant_where,
@@ -193,7 +209,7 @@ class RegulatoryRetriever:
                     filter_approved_only=filter_approved_only,
                     jurisdiction=jurisdiction,
                 )
-                if r.project_id == clean_pid
+                if r.project_id == clean_pid and (clean_tid is None or r.tenant_id == clean_tid)
             ]
 
             if tenant_only:

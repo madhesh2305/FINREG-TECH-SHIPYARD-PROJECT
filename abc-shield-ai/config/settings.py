@@ -43,6 +43,13 @@ class AppSettings(BaseSettings):
     )
     chroma_collection_name: str = "canonical_regulatory_records"
 
+    # Separate persistent store for tenant/project-specific documents
+    tenant_chroma_persist_dir: Path = ROOT_DIR / "data" / "tenant_chroma_db"
+    tenant_chroma_collection_name: str = "tenant_project_documents"
+
+    # Persistent SQLite store for AI/RAG Human Review Queue records
+    human_review_db_path: Path = ROOT_DIR / "data" / "human_review_queue.sqlite3"
+
     # Embedding
     embedding_model_name: str = "all-MiniLM-L6-v2"
 
@@ -76,6 +83,8 @@ class AppSettings(BaseSettings):
         "canonical_chroma_persist_dir",
         "legacy_chroma_persist_dir",
         "chroma_persist_dir",
+        "tenant_chroma_persist_dir",
+        "human_review_db_path",
         "data_raw_dir",
         "data_processed_dir",
         mode="after",

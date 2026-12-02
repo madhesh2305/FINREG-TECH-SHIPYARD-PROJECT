@@ -45,12 +45,18 @@ class RetrievedEvidenceItem(BaseModel):
     official_source: Optional[str] = Field(None, description="Canonical official URL / reference")
     version_date: Optional[str] = Field(None, description="Version or last updated timestamp")
     effective_date: Optional[str] = Field(None, description="Publication or effective date")
+    project_id: Optional[str] = Field(None, description="Project identifier when sourced from tenant corpus")
+    tenant_id: Optional[str] = Field(None, description="Tenant identifier when attached to tenant corpus")
+    corpus_source: str = Field("PUBLIC_SHARED", description="Corpus origin: 'PUBLIC_SHARED' or 'TENANT_PRIVATE'")
 
     @classmethod
     def from_retrieval_result(cls, chunk: RetrievalResult) -> "RetrievedEvidenceItem":
         """Convert a RetrievalResult into a RetrievedEvidenceItem preserving exact values."""
         sim = getattr(chunk, "similarity_score", None)
         dist = getattr(chunk, "distance", None)
+        pid = getattr(chunk, "project_id", None) or None
+        tid = getattr(chunk, "tenant_id", None) or None
+        corpus_src = getattr(chunk, "corpus_source", None) or ("TENANT_PRIVATE" if pid else "PUBLIC_SHARED")
         return cls(
             chunk_id=chunk.chunk_id,
             record_id=chunk.record_id,
@@ -67,6 +73,9 @@ class RetrievedEvidenceItem(BaseModel):
             official_source=chunk.official_source,
             version_date=chunk.version_date,
             effective_date=chunk.effective_date,
+            project_id=pid,
+            tenant_id=tid,
+            corpus_source=corpus_src,
         )
 
 

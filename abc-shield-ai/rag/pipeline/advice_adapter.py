@@ -170,6 +170,7 @@ class AdviceRAGAdapter:
 
         resolved_filter_approved = filter_approved_only
         tenant_only = False
+        resolved_tenant_id = None
         if context and isinstance(context, dict):
             if not resolved_jurisdiction:
                 jur = context.get("jurisdiction")
@@ -179,6 +180,9 @@ class AdviceRAGAdapter:
                 area = context.get("regulatory_area")
                 if area and isinstance(area, str) and area.strip():
                     resolved_area = area.strip()
+            raw_tid = context.get("tenant_id")
+            if raw_tid and isinstance(raw_tid, str) and raw_tid.strip():
+                resolved_tenant_id = raw_tid.strip()
             if "filter_approved_only" in context:
                 resolved_filter_approved = bool(context["filter_approved_only"])
             elif "approved_only" in context:
@@ -216,6 +220,7 @@ class AdviceRAGAdapter:
                 request_id=req_id,
                 project_id=clean_project_id,
                 tenant_only=tenant_only,
+                tenant_id=resolved_tenant_id,
             )
 
             external_status = StructuredResponseBuilder.map_external_status(response)

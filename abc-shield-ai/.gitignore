@@ -17,7 +17,10 @@ env/
 # ChromaDB runtime databases and binary index caches (reproduced via scripts/seed_canonical_vectors.py)
 data/processed/chroma_db/
 data/staging/madhesh_handover/step6/chroma_db/
+data/tenant_chroma_db/
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.bin
 *.log
 *.tmp

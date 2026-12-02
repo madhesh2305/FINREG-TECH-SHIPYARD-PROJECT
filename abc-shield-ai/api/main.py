@@ -21,6 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from api.routes.health import router as health_router
 from api.routes.query import router as query_router, execute_query
 from api.routes.compare import router as compare_router
+from api.routes.human_reviews import router as human_reviews_router
 from api.dependencies import get_grounded_generator
 from rag.output.structured_response import StructuredAIResponse
 from config.settings import settings
@@ -80,7 +81,8 @@ app = FastAPI(
         "Unifies semantic vector retrieval, grounded LLM generation, deterministic citations, evidence GAP handling, "
         "and conflict detection into a single stable REST API contract.\n\n"
         "**Legal Notice**: This system is a development prototype and provides source-grounded regulatory intelligence. "
-        "It does not constitute formal legal advice. All current regulatory records are marked Candidate - Awaiting Approval."
+        "It does not constitute formal legal advice. Canonical 25 regulatory records are Programme/SME-approved (20 October 2026); "
+        "legacy and deferred/candidate records remain unapproved and subject to compliance SME review."
     ),
     version="1.0.0",
     docs_url="/docs",
@@ -95,7 +97,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -103,6 +105,7 @@ app.add_middleware(
 app.include_router(health_router)
 app.include_router(query_router)
 app.include_router(compare_router)
+app.include_router(human_reviews_router)
 
 # Register root-level fallback routes for Builder and Backend integration
 app.add_api_route("/rag/analyze", execute_query, methods=["POST"], response_model=StructuredAIResponse, include_in_schema=False)
