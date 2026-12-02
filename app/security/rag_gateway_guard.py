@@ -36,6 +36,7 @@ CORPUS_PROJECT_TENANT_ONLY = "PROJECT_TENANT_ONLY"
 CORPUS_PUBLIC_AND_PROJECT_TENANT = "PUBLIC_AND_PROJECT_TENANT"
 
 _EPOCH_RELEVANT_EVENTS = frozenset({
+    "PROJECT_CREATED",
     "ATTACHMENT_UPLOADED",
     "RAG_DOC_STAGING",
     "RAG_DOC_ACTIVATED",
@@ -193,9 +194,13 @@ def compute_project_authz_state(
         .all()
     )
 
-    is_deleting = any(
-        ev.event_type in ("RAG_PROJECT_DELETING", "PROJECT_DELETED") for ev in events
-    )
+    is_deleting = False
+    for ev in events:
+        if ev.entity_type == "PROJECT" and ev.entity_id is not None and int(ev.entity_id) == project_id:
+            if ev.event_type == "PROJECT_CREATED":
+                is_deleting = False
+            elif ev.event_type in ("RAG_PROJECT_DELETING", "PROJECT_DELETED"):
+                is_deleting = True
     epoch = max((int(ev.audit_event_id) for ev in events), default=0)
 
     # Track per-attachment latest lifecycle block/staging state from append-only audit events
@@ -203,7 +208,9 @@ def compute_project_authz_state(
     for ev in events:
         if ev.entity_type == "ATTACHMENT" and ev.entity_id is not None:
             eid = int(ev.entity_id)
-            if ev.event_type in ("RAG_DOC_REVOKING", "RAG_DOC_DEACTIVATED", "RAG_RECOVERY_PENDING", "PROJECT_ATTACHMENT_REMOVED"):
+            if ev.event_type == "ATTACHMENT_UPLOADED":
+                doc_state.pop(eid, None)
+            elif ev.event_type in ("RAG_DOC_REVOKING", "RAG_DOC_DEACTIVATED", "RAG_RECOVERY_PENDING", "PROJECT_ATTACHMENT_REMOVED"):
                 doc_state[eid] = "BLOCKED"
             elif ev.event_type == "RAG_DOC_STAGING":
                 doc_state[eid] = "STAGING"
@@ -364,10 +371,10 @@ def verify_post_retrieval_authorization(
     rag_payload: Dict[str, Any],
 ) -> Tuple[bool, Optional[str]]:
     """Barrier 3: Re-verify in PG after :8001 responds to block t0->t1->t2 deletion races."""
-    if pre_ctx.project is None:
+    if pre_ctx.project is None and not pre_ctx.verified_project_id:
         return True, None
 
-    pid = int(pre_ctx.project.project_id)
+    pid = int(pre_ctx.verified_project_id) if pre_ctx.verified_project_id else int(pre_ctx.project.project_id)
     # Expire cached SQLAlchemy objects so this read sees commits from concurrent workers
     db.expire_all()
     project = db.query(Project).filter(Project.project_id == pid).first()
@@ -495,80 +502,209 @@ def record_recovery_pending(
     return int(ev.audit_event_id)
 
 
+def _event_belongs_to_project(ev: AuditEvent, pid: int) -> bool:
+    """Identify project affinity cleanly even after delete_project sets AuditEvent.project_id=None."""
+    if ev.project_id is not None and int(ev.project_id) == pid:
+        return True
+    if ev.entity_type == "PROJECT" and ev.entity_id is not None and int(ev.entity_id) == pid:
+        return True
+    nv = ev.new_values if isinstance(ev.new_values, dict) else {}
+    return str(nv.get("project_id") or "").strip() == str(pid)
+
+
 def reconcile_pending_rag_revocations(db: Session, rag_client: Any) -> Dict[str, int]:
-    """Reconcile pending RAG_RECOVERY_PENDING cleanup events once :8001 recovers."""
+    """Safely reconcile durable RAG_RECOVERY_PENDING events with per-project locks and reactivation guards."""
+    from app.security.rag_lock_manager import project_coordination_lock
+
     pending_events = (
         db.query(AuditEvent)
         .filter(AuditEvent.event_type == "RAG_RECOVERY_PENDING")
         .order_by(AuditEvent.audit_event_id.asc())
         .all()
     )
-    resolved_events = (
+    resolved_initial = (
         db.query(AuditEvent)
         .filter(AuditEvent.event_type == "RAG_RECOVERY_RESOLVED")
         .all()
     )
     resolved_source_ids = {
         int((ev.new_values or {}).get("pending_audit_event_id", -1))
-        for ev in resolved_events
-        if isinstance(ev.new_values, dict)
+        for ev in resolved_initial
+        if isinstance(ev.new_values, dict) and (ev.new_values or {}).get("pending_audit_event_id") is not None
     }
 
     reconciled = 0
     failed = 0
+    superseded = 0
+    blocked_mismatch = 0
+
     for ev in pending_events:
-        if int(ev.audit_event_id) in resolved_source_ids:
+        pending_id = int(ev.audit_event_id)
+        if pending_id in resolved_source_ids:
             continue
-        meta = ev.new_values or {}
-        action = str(meta.get("action", "")).upper()
+
+        meta = ev.new_values if isinstance(ev.new_values, dict) else {}
+        action = str(meta.get("action") or "").strip().upper()
         pid = int(meta.get("project_id") or ev.project_id or 0)
         eid = int(meta.get("entity_id") or ev.entity_id or 0)
-        epoch = max(int(meta.get("fence_epoch") or 0), int(ev.audit_event_id))
+        epoch = max(int(meta.get("fence_epoch") or 0), pending_id)
         actor_id = f"service:recovery:{ev.actor_user_id or 0}"
-        try:
-            if action == "DELETE_PROJECT_VECTORS":
-                rag_client.purge_tenant_project(
-                    project_id=pid,
-                    actor_user_id=actor_id,
-                    fence_epoch=epoch,
-                )
-            elif action == "DELETE_DOC_VECTORS":
-                rag_client.revoke_tenant_document(
-                    project_id=pid,
-                    document_id=str(eid),
-                    actor_user_id=actor_id,
-                    fence_epoch=epoch,
-                )
-            elif action == "DEACTIVATE_DOC_VECTORS":
-                rag_client.deactivate_tenant_document(
-                    project_id=pid,
-                    document_id=str(eid),
-                    actor_user_id=actor_id,
-                    fence_epoch=epoch,
-                )
-            else:
-                continue
 
-            log_audit_event(
-                db=db,
-                project_id=ev.project_id,
-                actor_user_id=ev.actor_user_id,
-                event_type="RAG_RECOVERY_RESOLVED",
-                entity_type=ev.entity_type,
-                entity_id=ev.entity_id,
-                event_description=f"Reconciled pending RAG cleanup event #{ev.audit_event_id} ({action})",
-                new_values={
-                    "pending_audit_event_id": int(ev.audit_event_id),
-                    "action": action,
-                    "project_id": pid,
-                    "entity_id": eid,
-                    "fence_epoch": epoch,
-                },
-            )
-            db.commit()
-            reconciled += 1
-        except Exception:
-            db.rollback()
-            failed += 1
+        if pid <= 0 or action not in (
+            "DELETE_PROJECT_VECTORS",
+            "DELETE_DOC_VECTORS",
+            "DEACTIVATE_DOC_VECTORS",
+        ):
+            continue
 
-    return {"reconciled": reconciled, "failed": failed}
+        with project_coordination_lock(db, pid, session_scoped=True):
+            try:
+                db.expire_all()
+
+                # In-lock idempotency verification
+                already_resolved = any(
+                    isinstance(r.new_values, dict)
+                    and r.new_values.get("pending_audit_event_id") is not None
+                    and int(r.new_values.get("pending_audit_event_id")) == pending_id
+                    for r in db.query(AuditEvent)
+                    .filter(AuditEvent.event_type == "RAG_RECOVERY_RESOLVED")
+                    .all()
+                )
+                if already_resolved:
+                    resolved_source_ids.add(pending_id)
+                    continue
+
+                live_project = db.query(Project).filter(Project.project_id == pid).first()
+                live_attachment = (
+                    db.query(ProjectAttachment)
+                    .filter(
+                        ProjectAttachment.attachment_id == eid,
+                        ProjectAttachment.project_id == pid,
+                    )
+                    .first()
+                    if eid > 0
+                    else None
+                )
+
+                later_events = [
+                    row
+                    for row in db.query(AuditEvent)
+                    .filter(AuditEvent.audit_event_id > pending_id)
+                    .order_by(AuditEvent.audit_event_id.asc())
+                    .all()
+                    if _event_belongs_to_project(row, pid)
+                ]
+
+                resolution_status: Optional[str] = None
+                resolution_reason: Optional[str] = None
+
+                if action == "DEACTIVATE_DOC_VECTORS":
+                    doc_later = [
+                        row
+                        for row in later_events
+                        if row.entity_type == "ATTACHMENT" and row.entity_id is not None and int(row.entity_id) == eid
+                    ]
+                    if any(row.event_type == "RAG_DOC_ACTIVATED" for row in doc_later):
+                        resolution_status = "SUPERSEDED"
+                        resolution_reason = "NEWER_DOC_ACTIVATION"
+                    elif any(
+                        row.event_type in ("RAG_DOC_REVOKING", "PROJECT_ATTACHMENT_REMOVED")
+                        for row in doc_later
+                    ) or any(
+                        row.entity_type == "PROJECT"
+                        and row.entity_id is not None
+                        and int(row.entity_id) == pid
+                        and row.event_type in ("RAG_PROJECT_DELETING", "PROJECT_DELETED")
+                        for row in later_events
+                    ):
+                        resolution_status = "SUPERSEDED"
+                        resolution_reason = "NEWER_DELETE_LIFECYCLE"
+                    elif live_project is None or live_attachment is None:
+                        resolution_status = "BLOCKED_LIVE_ENTITY_MISMATCH"
+                        resolution_reason = "TARGET_ENTITY_NOT_LIVE_FOR_DEACTIVATE"
+                    else:
+                        rag_client.deactivate_tenant_document(
+                            project_id=pid,
+                            document_id=str(eid),
+                            actor_user_id=actor_id,
+                            fence_epoch=epoch,
+                        )
+                        resolution_status = "RECONCILED"
+
+                elif action == "DELETE_DOC_VECTORS":
+                    newer_doc_creation = any(
+                        row.entity_type == "ATTACHMENT"
+                        and row.entity_id is not None
+                        and int(row.entity_id) == eid
+                        and row.event_type in ("ATTACHMENT_UPLOADED", "RAG_DOC_STAGING", "RAG_DOC_ACTIVATED")
+                        for row in later_events
+                    )
+                    if live_attachment is not None or newer_doc_creation:
+                        resolution_status = "BLOCKED_LIVE_ENTITY_MISMATCH"
+                        resolution_reason = "LIVE_ATTACHMENT_OR_ID_REUSE_DETECTED"
+                    else:
+                        rag_client.revoke_tenant_document(
+                            project_id=pid,
+                            document_id=str(eid),
+                            actor_user_id=actor_id,
+                            fence_epoch=epoch,
+                        )
+                        resolution_status = "RECONCILED"
+
+                elif action == "DELETE_PROJECT_VECTORS":
+                    newer_project_creation = any(
+                        row.entity_type == "PROJECT"
+                        and row.entity_id is not None
+                        and int(row.entity_id) == pid
+                        and row.event_type == "PROJECT_CREATED"
+                        for row in later_events
+                    )
+                    if live_project is not None or newer_project_creation:
+                        resolution_status = "BLOCKED_LIVE_ENTITY_MISMATCH"
+                        resolution_reason = "LIVE_PROJECT_OR_ID_REUSE_DETECTED"
+                    else:
+                        rag_client.purge_tenant_project(
+                            project_id=pid,
+                            actor_user_id=actor_id,
+                            fence_epoch=epoch,
+                        )
+                        resolution_status = "RECONCILED"
+
+                log_audit_event(
+                    db=db,
+                    project_id=pid if live_project is not None else None,
+                    actor_user_id=ev.actor_user_id,
+                    event_type="RAG_RECOVERY_RESOLVED",
+                    entity_type=ev.entity_type,
+                    entity_id=ev.entity_id,
+                    event_description=(
+                        f"Resolved pending RAG cleanup event #{pending_id} ({action}): {resolution_status}"
+                    ),
+                    new_values={
+                        "pending_audit_event_id": pending_id,
+                        "action": action,
+                        "project_id": pid,
+                        "entity_id": eid,
+                        "fence_epoch": epoch,
+                        "resolution_status": resolution_status,
+                        **({"reason": resolution_reason} if resolution_reason else {}),
+                    },
+                )
+                db.commit()
+                resolved_source_ids.add(pending_id)
+                if resolution_status == "RECONCILED":
+                    reconciled += 1
+                elif resolution_status == "SUPERSEDED":
+                    superseded += 1
+                elif resolution_status == "BLOCKED_LIVE_ENTITY_MISMATCH":
+                    blocked_mismatch += 1
+            except Exception:
+                db.rollback()
+                failed += 1
+
+    return {
+        "reconciled": reconciled,
+        "failed": failed,
+        "superseded": superseded,
+        "blocked_mismatch": blocked_mismatch,
+    }

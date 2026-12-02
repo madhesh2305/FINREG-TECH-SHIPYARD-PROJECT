@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     RAG_MAX_PROJECT_AUTHZ_DOCS: int = 20000
     RAG_MAX_REQUEST_BODY_BYTES: int = 1_048_576
     RAG_GRANT_TTL_SECONDS: int = 15
+    RAG_RECONCILER_ENABLED: bool = True
+    RAG_RECONCILER_INTERVAL_SECONDS: int = 15
+    RAG_RECONCILER_MAX_BACKOFF_SECONDS: int = 300
 
     # Security & Rate Limiting Configurations (Phase 1 Hardening)
     RATE_LIMIT_ENABLED: bool = True

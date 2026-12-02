@@ -1,6 +1,7 @@
 from typing import List
 from sqlalchemy.orm import Session
-from app.core.exceptions import ValidationError
+from app.core.exceptions import ForbiddenError, ValidationError
+from app.models.project import Project
 from app.models.regulatory import RegulatorySource
 from app.schemas.ai import CitationItem, RetrievalRequest, RetrievalResponse
 
@@ -13,6 +14,12 @@ def retrieve_grounded_sources(db: Session, project_id: int, request: RetrievalRe
     - Never fabricates citations
     - Returns 'NO_SOURCE_FOUND' when no suitable source matches
     """
+    project = db.query(Project).filter(Project.project_id == project_id).first()
+    if project and project.status in ("DISABLED", "ARCHIVED"):
+        raise ForbiddenError(
+            f"Project '{project.project_code}' is {project.status.lower()} and cannot execute regulatory retrieval."
+        )
+
     clean_query = (request.query or "").strip()
     if len(clean_query) < 3 or len(clean_query) > 2000:
         raise ValidationError("Query length must be between 3 and 2000 characters.")

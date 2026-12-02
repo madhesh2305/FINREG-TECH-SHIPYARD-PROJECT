@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional
 
 import pypdf
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.core.pdf_utils import compute_file_sha256
 from app.models.attachment import ProjectAttachment
 from app.models.audit import AuditEvent
-from app.models.project import Project
+from app.models.project import Project, ProjectMember
 from app.security.rag_gateway_guard import (
     derive_attachment_visibility,
     record_recovery_pending,
@@ -208,7 +209,10 @@ def derive_attachment_lifecycle_map(db: Session, project_id: int) -> Dict[int, D
         entry["fence_epoch"] = max(int(entry.get("fence_epoch") or 0), int(ev.audit_event_id))
 
         etype = ev.event_type
-        if etype == "RAG_DOC_STAGING":
+        if etype == "ATTACHMENT_UPLOADED":
+            entry["activation_state"] = "NOT_YET_INDEXED"
+            entry["chunk_count"] = 0
+        elif etype == "RAG_DOC_STAGING":
             entry["activation_state"] = "STAGING"
         elif etype == "RAG_DOC_ACTIVATED":
             entry["activation_state"] = "ACTIVE"
@@ -276,19 +280,87 @@ def ingest_project_attachment(
     doc_sha256: Optional[str] = None,
     rag_client: Optional[RAGServiceClient] = None,
 ) -> Dict[str, Any]:
-    """Execute fail-closed STAGING -> vector index -> ACTIVE ingestion inside project lock.
-
-    Caller must hold `project_coordination_lock(db, project_id)` when orchestrating upload or reindex,
-    or this function acquires it cleanly.
-    """
+    """Execute fail-closed STAGING -> vector index -> ACTIVE ingestion inside session-scoped project lock."""
     pid = int(attachment.project_id)
     aid = int(attachment.attachment_id)
-    vis = derive_attachment_visibility(attachment)
-    sha = (doc_sha256 or "").strip().lower() or compute_file_sha256(attachment.storage_path)
-    created_iso = attachment.created_at.isoformat() if attachment.created_at else None
     client = rag_client or get_rag_service_client()
 
-    with project_coordination_lock(db, pid):
+    with project_coordination_lock(db, pid, session_scoped=True):
+        # 0. Re-read live DB/file state inside lock before staging to prevent delete/deactivate/reindex races
+        db.expire_all()
+        live_project = db.query(Project).filter(Project.project_id == pid).first()
+        if not live_project:
+            raise NotFoundError("Project not found or concurrently deleted.")
+        if live_project.status in ("DISABLED", "ARCHIVED"):
+            raise ForbiddenError(
+                f"Project '{live_project.project_code}' is {live_project.status.lower()} and cannot ingest documents."
+            )
+
+        live_member = (
+            db.query(ProjectMember)
+            .filter(
+                ProjectMember.project_id == pid,
+                ProjectMember.user_id == int(actor_user_id),
+                ProjectMember.member_status == "ACTIVE",
+            )
+            .first()
+        )
+        if not live_member:
+            raise ForbiddenError("Your project membership is no longer active.")
+
+        live_att = (
+            db.query(ProjectAttachment)
+            .filter(
+                ProjectAttachment.attachment_id == aid,
+                ProjectAttachment.project_id == pid,
+            )
+            .first()
+        )
+        if not live_att:
+            raise NotFoundError("Attachment was concurrently deleted and cannot be ingested.")
+
+        vis = derive_attachment_visibility(live_att)
+        if vis == "USER_PRIVATE" and int(live_att.uploaded_by) != int(actor_user_id):
+            raise ForbiddenError("You do not have permission to index another user's private document.")
+
+        lifecycle_map = derive_attachment_lifecycle_map(db, pid)
+        if lifecycle_map.get(aid, {}).get("activation_state") == "REVOKED":
+            raise NotFoundError("Attachment has been revoked and cannot be re-staged.")
+
+        latest_proj_created = (
+            db.query(AuditEvent.audit_event_id)
+            .filter(
+                AuditEvent.entity_type == "PROJECT",
+                AuditEvent.entity_id == pid,
+                AuditEvent.event_type == "PROJECT_CREATED",
+            )
+            .order_by(AuditEvent.audit_event_id.desc())
+            .first()
+        )
+        min_proj_ev_id = int(latest_proj_created[0]) if latest_proj_created else 0
+        deleting_tombstone = (
+            db.query(AuditEvent.audit_event_id)
+            .filter(
+                AuditEvent.entity_type == "PROJECT",
+                AuditEvent.entity_id == pid,
+                AuditEvent.audit_event_id > min_proj_ev_id,
+                AuditEvent.event_type.in_(("RAG_PROJECT_DELETING", "PROJECT_DELETED")),
+            )
+            .first()
+        )
+        if deleting_tombstone is not None:
+            raise ConflictError(f"Project '{live_project.project_code}' is being deleted.")
+
+        if not live_att.storage_path or not os.path.isfile(live_att.storage_path):
+            raise NotFoundError("Stored PDF file no longer exists on disk.")
+
+        actual_sha = compute_file_sha256(live_att.storage_path).strip().lower()
+        expected_sha = (doc_sha256 or "").strip().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise ConflictError("Stored PDF content changed unexpectedly before ingestion.")
+        sha = actual_sha
+        created_iso = live_att.created_at.isoformat() if live_att.created_at else None
+
         # 1. Commit STAGING state BEFORE any vector operation (hidden from retrieval)
         staging_ev = log_audit_event(
             db=db,
@@ -297,13 +369,13 @@ def ingest_project_attachment(
             event_type="RAG_DOC_STAGING",
             entity_type="ATTACHMENT",
             entity_id=aid,
-            event_description=f"Staging PDF attachment '{attachment.original_filename}' (#{aid}) for Project {pid}",
+            event_description=f"Staging PDF attachment '{live_att.original_filename}' (#{aid}) for Project {pid}",
             new_values={
                 "attachment_id": aid,
                 "project_id": pid,
-                "owner_user_id": int(attachment.uploaded_by),
+                "owner_user_id": int(live_att.uploaded_by),
                 "visibility": vis,
-                "category": attachment.category,
+                "category": live_att.category,
                 "document_sha256": sha,
                 "state": "STAGING",
             },
@@ -314,7 +386,7 @@ def ingest_project_attachment(
 
         # 2. Extract and chunk text safely
         try:
-            chunks = extract_pdf_page_chunks(attachment.storage_path, attachment.original_filename)
+            chunks = extract_pdf_page_chunks(live_att.storage_path, live_att.original_filename)
         except Exception as exc:
             logger.warning("PDF extraction failed for attachment #%s in project %s: %s", aid, pid, exc)
             log_audit_event(
@@ -324,7 +396,7 @@ def ingest_project_attachment(
                 event_type="RAG_DOC_DEACTIVATED",
                 entity_type="ATTACHMENT",
                 entity_id=aid,
-                event_description=f"PDF extraction failed for '{attachment.original_filename}' (#{aid})",
+                event_description=f"PDF extraction failed for '{live_att.original_filename}' (#{aid})",
                 new_values={
                     "attachment_id": aid,
                     "project_id": pid,
@@ -344,7 +416,7 @@ def ingest_project_attachment(
                 event_type="RAG_DOC_DEACTIVATED",
                 entity_type="ATTACHMENT",
                 entity_id=aid,
-                event_description=f"No extractable text found in '{attachment.original_filename}' (#{aid}); left unindexed",
+                event_description=f"No extractable text found in '{live_att.original_filename}' (#{aid}); left unindexed",
                 new_values={
                     "attachment_id": aid,
                     "project_id": pid,
@@ -363,14 +435,14 @@ def ingest_project_attachment(
             client.stage_tenant_document(
                 project_id=pid,
                 document_id=str(aid),
-                document_owner_id=str(attachment.uploaded_by),
+                document_owner_id=str(live_att.uploaded_by),
                 actor_user_id=str(actor_user_id),
                 visibility=vis,
                 fence_epoch=fence_epoch,
                 document_sha256=sha,
-                filename=attachment.original_filename,
+                filename=live_att.original_filename,
                 chunks=chunks,
-                category=attachment.category,
+                category=live_att.category,
                 project_jurisdiction=proj_jurisdiction,
                 created_at=created_iso,
             )
@@ -391,11 +463,11 @@ def ingest_project_attachment(
                 event_type="RAG_DOC_ACTIVATED",
                 entity_type="ATTACHMENT",
                 entity_id=aid,
-                event_description=f"Activated {updated_count} RAG chunks for '{attachment.original_filename}' (#{aid})",
+                event_description=f"Activated {updated_count} RAG chunks for '{live_att.original_filename}' (#{aid})",
                 new_values={
                     "attachment_id": aid,
                     "project_id": pid,
-                    "owner_user_id": int(attachment.uploaded_by),
+                    "owner_user_id": int(live_att.uploaded_by),
                     "visibility": vis,
                     "document_sha256": sha,
                     "chunk_count": updated_count,
@@ -414,7 +486,7 @@ def ingest_project_attachment(
                 event_type="RAG_DOC_DEACTIVATED",
                 entity_type="ATTACHMENT",
                 entity_id=aid,
-                event_description=f"Deactivated partial RAG ingestion for '{attachment.original_filename}' (#{aid})",
+                event_description=f"Deactivated partial RAG ingestion for '{live_att.original_filename}' (#{aid})",
                 new_values={
                     "attachment_id": aid,
                     "project_id": pid,

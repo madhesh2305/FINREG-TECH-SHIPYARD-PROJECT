@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -13,13 +15,77 @@ logger = logging.getLogger("finregtech_shipyard")
 
 is_production = settings.ENVIRONMENT.lower() == "production"
 
+
+def run_pending_rag_reconciliation_cycle() -> dict:
+    """Execute one pending vector-revocation reconciliation pass using dynamic SessionLocal lookup."""
+    import app.db.session as db_session_module
+    from app.security.rag_gateway_guard import reconcile_pending_rag_revocations
+    from app.services.rag_service import get_rag_service_client
+
+    db = db_session_module.SessionLocal()
+    try:
+        return reconcile_pending_rag_revocations(db, get_rag_service_client())
+    finally:
+        db.close()
+
+
+async def _rag_reconciliation_loop() -> None:
+    """Periodic non-blocking reconciler loop with bounded exponential backoff on failures."""
+    base_interval = max(1, int(getattr(settings, "RAG_RECONCILER_INTERVAL_SECONDS", 15)))
+    max_backoff = max(base_interval, int(getattr(settings, "RAG_RECONCILER_MAX_BACKOFF_SECONDS", 300)))
+    backoff = base_interval
+
+    # Immediate startup pass (after HTTP readiness yields) without blocking app boot indefinitely
+    while True:
+        try:
+            summary = await asyncio.to_thread(run_pending_rag_reconciliation_cycle)
+            if int(summary.get("failed", 0)) > 0:
+                wait_s = backoff
+                backoff = min(max_backoff, max(base_interval, backoff * 2))
+            else:
+                backoff = base_interval
+                wait_s = base_interval
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Pending RAG revocation reconciliation cycle failed: %s", exc)
+            wait_s = backoff
+            backoff = min(max_backoff, max(base_interval, backoff * 2))
+
+        try:
+            await asyncio.sleep(wait_s)
+        except asyncio.CancelledError:
+            raise
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage background pending-revocation reconciliation outside test environments."""
+    reconciler_task = None
+    env_name = (settings.ENVIRONMENT or "").strip().lower()
+    if getattr(settings, "RAG_RECONCILER_ENABLED", True) and env_name != "test":
+        reconciler_task = asyncio.create_task(_rag_reconciliation_loop())
+        logger.info("Started background pending RAG revocation reconciler loop.")
+
+    try:
+        yield
+    finally:
+        if reconciler_task is not None:
+            reconciler_task.cancel()
+            try:
+                await reconciler_task
+            except asyncio.CancelledError:
+                pass
+
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Enterprise-grade non-production backend for FinRegTech Shipyard – FCC Project Cockpit (Week 4 MVP). Implements strict role-based access control, PostgreSQL multi-schema persistence, and grounded regulatory intelligence.",
     version="0.4.0",
     docs_url=None if is_production else "/docs",
     redoc_url=None if is_production else "/redoc",
-    openapi_url=None if is_production else "/openapi.json"
+    openapi_url=None if is_production else "/openapi.json",
+    lifespan=lifespan,
 )
 
 # CORS Configuration for Harshini's Next.js/React frontend

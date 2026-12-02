@@ -50,7 +50,9 @@ def _get_temp_dir() -> str:
 
 def _assert_project_writable(db: Session, project_id: int) -> Project:
     project = db.query(Project).filter(Project.project_id == project_id).first()
-    if project and project.status in ("DISABLED", "ARCHIVED"):
+    if not project:
+        raise NotFoundError("Project not found")
+    if project.status in ("DISABLED", "ARCHIVED"):
         raise ForbiddenError(f"Project '{project.project_code}' is disabled/archived and cannot be modified.")
     return project
 
@@ -120,7 +122,17 @@ async def upload_attachment(
             SimpleNamespace(category=category[:50], original_filename=clean_filename)
         )
 
-        with project_coordination_lock(db, pid):
+        with project_coordination_lock(db, pid, session_scoped=True):
+            db.expire_all()
+            _assert_project_writable(db, pid)
+            active_mem = db.query(ProjectMember).filter(
+                ProjectMember.project_id == pid,
+                ProjectMember.user_id == current_user.user_id,
+                ProjectMember.member_status == "ACTIVE",
+            ).first()
+            if not active_mem:
+                raise ForbiddenError("Your project membership is no longer active.")
+
             duplicate = find_duplicate_project_attachment(
                 db,
                 project_id=pid,
@@ -175,6 +187,21 @@ async def upload_attachment(
             committed = True
             db.refresh(attachment)
 
+            ingestion = ingest_project_attachment(
+                db=db,
+                attachment=attachment,
+                actor_user_id=current_user.user_id,
+                doc_sha256=doc_sha256,
+            )
+            db.refresh(attachment)
+            response_obj = _build_attachment_response(
+                attachment,
+                activation_state=str(ingestion.get("activation_state") or "NOT_YET_INDEXED"),
+                chunk_count=int(ingestion.get("chunk_count") or 0),
+                document_sha256=str(ingestion.get("document_sha256") or doc_sha256),
+                visibility=vis,
+            )
+
     except Exception:
         db.rollback()
         if tmp_path and os.path.exists(tmp_path):
@@ -189,20 +216,7 @@ async def upload_attachment(
                 pass
         raise
 
-    ingestion = ingest_project_attachment(
-        db=db,
-        attachment=attachment,
-        actor_user_id=current_user.user_id,
-        doc_sha256=doc_sha256,
-    )
-
-    return _build_attachment_response(
-        attachment,
-        activation_state=str(ingestion.get("activation_state") or "NOT_YET_INDEXED"),
-        chunk_count=int(ingestion.get("chunk_count") or 0),
-        document_sha256=str(ingestion.get("document_sha256") or doc_sha256),
-        visibility=vis,
-    )
+    return response_obj
 
 
 @router.get(
@@ -293,32 +307,34 @@ def reindex_attachment(
     db: Session = Depends(get_db)
 ):
     pid = membership.project_id
-    _assert_project_writable(db, pid)
-    attachment = db.query(ProjectAttachment).filter(
-        ProjectAttachment.attachment_id == attachmentId,
-        ProjectAttachment.project_id == pid
-    ).first()
+    with project_coordination_lock(db, pid, session_scoped=True):
+        db.expire_all()
+        _assert_project_writable(db, pid)
+        attachment = db.query(ProjectAttachment).filter(
+            ProjectAttachment.attachment_id == attachmentId,
+            ProjectAttachment.project_id == pid
+        ).first()
 
-    if not attachment:
-        raise NotFoundError("Attachment not found in this project")
+        if not attachment:
+            raise NotFoundError("Attachment not found in this project")
 
-    vis = _enforce_attachment_privacy(attachment, current_user.user_id)
+        vis = _enforce_attachment_privacy(attachment, current_user.user_id)
 
-    if not attachment.storage_path or not os.path.exists(attachment.storage_path):
-        raise NotFoundError("Stored file not found on disk")
+        if not attachment.storage_path or not os.path.exists(attachment.storage_path):
+            raise NotFoundError("Stored file not found on disk")
 
-    ingestion = ingest_project_attachment(
-        db=db,
-        attachment=attachment,
-        actor_user_id=current_user.user_id,
-    )
-    return _build_attachment_response(
-        attachment,
-        activation_state=str(ingestion.get("activation_state") or "NOT_YET_INDEXED"),
-        chunk_count=int(ingestion.get("chunk_count") or 0),
-        document_sha256=ingestion.get("document_sha256"),
-        visibility=vis,
-    )
+        ingestion = ingest_project_attachment(
+            db=db,
+            attachment=attachment,
+            actor_user_id=current_user.user_id,
+        )
+        return _build_attachment_response(
+            attachment,
+            activation_state=str(ingestion.get("activation_state") or "NOT_YET_INDEXED"),
+            chunk_count=int(ingestion.get("chunk_count") or 0),
+            document_sha256=ingestion.get("document_sha256"),
+            visibility=vis,
+        )
 
 
 @router.delete(
@@ -341,8 +357,17 @@ def delete_attachment(
     from app.services.rag_service import RAGServiceClient
 
     pid = membership.project_id
-    _assert_project_writable(db, pid)
-    with project_coordination_lock(db, pid):
+    with project_coordination_lock(db, pid, session_scoped=True):
+        db.expire_all()
+        _assert_project_writable(db, pid)
+        active_mem = db.query(ProjectMember).filter(
+            ProjectMember.project_id == pid,
+            ProjectMember.user_id == current_user.user_id,
+            ProjectMember.member_status == "ACTIVE",
+        ).first()
+        if not active_mem:
+            raise ForbiddenError("Your project membership is no longer active.")
+
         attachment = db.query(ProjectAttachment).filter(
             ProjectAttachment.attachment_id == attachmentId,
             ProjectAttachment.project_id == pid

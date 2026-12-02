@@ -2,12 +2,13 @@
 
 import base64
 import gzip
+import hashlib
 import json
 import time
 import uuid
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
 
@@ -519,6 +520,217 @@ class RAGServiceClient:
             raise
 
 
+APPROVAL_EXPLICIT_APPROVED = "EXPLICIT_APPROVED"
+APPROVAL_EXPLICIT_UNAPPROVED = "EXPLICIT_UNAPPROVED"
+APPROVAL_METADATA_OMITTED = "METADATA_OMITTED"
+
+AGGREGATE_NO_EVIDENCE = "NO_EVIDENCE"
+AGGREGATE_MIXED = "MIXED"
+
+_APPROVAL_PRECEDENCE = {
+    APPROVAL_EXPLICIT_UNAPPROVED: 3,
+    APPROVAL_METADATA_OMITTED: 2,
+    APPROVAL_EXPLICIT_APPROVED: 1,
+}
+_UNAPPROVED_STATUS_MARKERS = (
+    "PENDING",
+    "UNAPPROVED",
+    "CANDIDATE",
+    "REJECTED",
+    "CHANGES_REQUESTED",
+    "AWAITING",
+)
+_APPROVED_STATUS_EXACT = frozenset({"APPROVED", "VALIDATED", "SME_APPROVED"})
+_AMBIGUOUS_ENTITY = object()
+
+
+def classify_item_approval(item: Dict[str, Any]) -> str:
+    """Classify an evidence/citation/provenance item into the strict tri-state approval model."""
+    if not isinstance(item, dict):
+        return APPROVAL_METADATA_OMITTED
+    raw_flag = item.get("is_approved_for_rag")
+    if raw_flag is True:
+        return APPROVAL_EXPLICIT_APPROVED
+    if raw_flag is False:
+        return APPROVAL_EXPLICIT_UNAPPROVED
+
+    raw_status = str(item.get("validation_status") or item.get("validationStatus") or "").strip()
+    if raw_status:
+        upper_status = raw_status.upper()
+        if any(marker in upper_status for marker in _UNAPPROVED_STATUS_MARKERS):
+            return APPROVAL_EXPLICIT_UNAPPROVED
+        if upper_status in _APPROVED_STATUS_EXACT:
+            return APPROVAL_EXPLICIT_APPROVED
+
+    return APPROVAL_METADATA_OMITTED
+
+
+def _clean_id_token(val: Any) -> str:
+    if val is None:
+        return ""
+    return str(val).strip()
+
+
+def evaluate_def27_governance(
+    rag_result: Dict[str, Any],
+    *,
+    is_comparison: bool = False,
+) -> Dict[str, Any]:
+    """Pure deterministic DEF-27 evaluator with non-collapsing unique evidence & tri-state approval.
+
+    Performs zero database writes.
+    """
+    if not isinstance(rag_result, dict):
+        rag_result = {}
+
+    meta_raw = rag_result.get("metadata")
+    if not isinstance(meta_raw, dict):
+        meta_raw = {}
+
+    records: Dict[Any, Dict[str, Any]] = {}
+    entity_to_chunk_key: Dict[Tuple[str, ...], Any] = {}
+    list_occ: Dict[Tuple[str, Tuple[Any, ...]], int] = {}
+
+    for list_name in ("retrieved_evidence", "citations", "provenance"):
+        items = rag_result.get(list_name) or []
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+
+            cid = _clean_id_token(item.get("chunk_id"))
+            did = _clean_id_token(item.get("document_id"))
+            rid = _clean_id_token(item.get("record_id") or item.get("recordId"))
+            sid = _clean_id_token(item.get("source_id") or item.get("sourceId"))
+            cit_id = _clean_id_token(item.get("citation_id"))
+            sec = _clean_id_token(item.get("section_article") or item.get("section")).lower()
+
+            has_identifier = bool(cid or did or rid or sid or cit_id)
+            if cid:
+                canonical_key: Any = ("chunk", cid)
+                if did or sid:
+                    esig = ("ent_sig", did, sid, sec)
+                    existing = entity_to_chunk_key.get(esig)
+                    if existing is None:
+                        entity_to_chunk_key[esig] = canonical_key
+                    elif existing != canonical_key:
+                        entity_to_chunk_key[esig] = _AMBIGUOUS_ENTITY
+            elif did or rid or sid or cit_id:
+                matched_chunk_key = None
+                if (did or sid) and list_name != "retrieved_evidence":
+                    esig = ("ent_sig", did, sid, sec)
+                    candidate = entity_to_chunk_key.get(esig)
+                    if candidate is not None and candidate is not _AMBIGUOUS_ENTITY:
+                        if list_occ.get((list_name, esig), 0) == 0:
+                            matched_chunk_key = candidate
+                        list_occ[(list_name, esig)] = list_occ.get((list_name, esig), 0) + 1
+
+                if matched_chunk_key is not None:
+                    canonical_key = matched_chunk_key
+                else:
+                    base_entity: Tuple[Any, ...] = (
+                        ("entity", did, rid, sid, sec) if (did or rid or sid) else ("cit", cit_id, sec)
+                    )
+                    occ = list_occ.get((list_name, base_entity), 0)
+                    list_occ[(list_name, base_entity)] = occ + 1
+                    canonical_key = (*base_entity, occ)
+            else:
+                ttl = _clean_id_token(item.get("title") or item.get("sourceTitle") or item.get("regulation"))
+                url = _clean_id_token(item.get("official_source") or item.get("officialSource") or item.get("url") or item.get("sourceUrl"))
+                txt = _clean_id_token(item.get("text") or item.get("content"))
+                fp = hashlib.sha256(f"{ttl}|{sec}|{url}|{txt}".encode("utf-8")).hexdigest()[:16]
+                canonical_key = ("unkeyed", list_name, idx, fp)
+
+            item_state = classify_item_approval(item)
+            existing_rec = records.get(canonical_key)
+            if existing_rec is None:
+                records[canonical_key] = {
+                    "state": item_state,
+                    "has_identifier": has_identifier,
+                }
+            else:
+                if _APPROVAL_PRECEDENCE[item_state] > _APPROVAL_PRECEDENCE[existing_rec["state"]]:
+                    existing_rec["state"] = item_state
+                existing_rec["has_identifier"] = existing_rec["has_identifier"] and has_identifier
+
+    approved_count = sum(1 for r in records.values() if r["state"] == APPROVAL_EXPLICIT_APPROVED)
+    unapproved_count = sum(1 for r in records.values() if r["state"] == APPROVAL_EXPLICIT_UNAPPROVED)
+    omitted_count = sum(1 for r in records.values() if r["state"] == APPROVAL_METADATA_OMITTED)
+    total_unique = len(records)
+    has_unkeyed = any(not r["has_identifier"] for r in records.values())
+
+    if total_unique == 0:
+        approval_state = AGGREGATE_NO_EVIDENCE
+    elif approved_count == total_unique:
+        approval_state = APPROVAL_EXPLICIT_APPROVED
+    elif unapproved_count == total_unique:
+        approval_state = APPROVAL_EXPLICIT_UNAPPROVED
+    elif omitted_count == total_unique:
+        approval_state = APPROVAL_METADATA_OMITTED
+    else:
+        approval_state = AGGREGATE_MIXED
+
+    raw_status = str(rag_result.get("status") or "").strip().upper()
+    grounded_val = rag_result.get("grounded") is True
+    gap_raw = rag_result.get("gap")
+    has_gap = bool(
+        (isinstance(gap_raw, dict) and (gap_raw.get("is_gap") or gap_raw.get("isGapDetected")))
+        or meta_raw.get("has_gap", False)
+    )
+    conflicts_raw = rag_result.get("conflicts") or []
+    differences_raw = rag_result.get("differences") or []
+    has_conflict = bool(
+        conflicts_raw
+        or differences_raw
+        or raw_status in ("CONFLICTING_EVIDENCE", "CONFLICT_DETECTED")
+    )
+    bad_status = raw_status in (
+        "INSUFFICIENT_EVIDENCE",
+        "OUT_OF_SCOPE",
+        "UNAPPROVED_EVIDENCE",
+        "CONFLICTING_EVIDENCE",
+        "NEEDS_HUMAN_REVIEW",
+        "GAP_DETECTED",
+        "NO_SOURCE_FOUND",
+        "ERROR",
+    )
+    upstream_review = bool(
+        meta_raw.get("requires_human_review") is True
+        or rag_result.get("human_review_required") is True
+    )
+
+    requires_human_review = bool(
+        is_comparison
+        or has_conflict
+        or has_gap
+        or not grounded_val
+        or bad_status
+        or unapproved_count > 0
+        or omitted_count > 0
+        or approved_count == 0
+        or has_unkeyed
+        or upstream_review
+    )
+
+    has_candidate = unapproved_count > 0
+    if total_unique == 0 and isinstance(meta_raw.get("has_candidate_evidence"), bool):
+        has_candidate = bool(meta_raw.get("has_candidate_evidence"))
+
+    return {
+        "approval_state": approval_state,
+        "unique_evidence_count": total_unique,
+        "approved_evidence_count": approved_count,
+        "unapproved_evidence_count": unapproved_count,
+        "omitted_approval_evidence_count": omitted_count,
+        "has_unkeyed_evidence": has_unkeyed,
+        "requires_human_review": requires_human_review,
+        "has_candidate_evidence": has_candidate,
+        "has_gap": has_gap,
+        "has_conflict": has_conflict,
+    }
+
+
 def format_rag_response_for_frontend(
     rag_result: Dict[str, Any],
     query_text: str,
@@ -533,56 +745,83 @@ def format_rag_response_for_frontend(
     retrieved_raw = rag_result.get("retrieved_evidence", [])
     meta_raw = rag_result.get("metadata", {}) or {}
 
-    # Format citations preserving both statutory naming styles
+    is_comparison = bool(differences_raw or rag_result.get("comparison_id"))
+    gov = evaluate_def27_governance(rag_result, is_comparison=is_comparison)
+
+    # Format citations preserving both statutory naming styles and omitted vs explicit approval state
     formatted_citations = []
     for c in citations_raw:
+        if not isinstance(c, dict):
+            continue
         sec = c.get("section_article") or c.get("section") or ""
-        url = c.get("official_source") or c.get("url") or ""
-        formatted_citations.append({
+        url = c.get("official_source") or c.get("sourceUrl") or c.get("url") or ""
+        item_state = classify_item_approval(c)
+        cit_entry: Dict[str, Any] = {
             "source_id": c.get("source_id", ""),
             "citation_id": c.get("citation_id", ""),
             "chunk_id": c.get("chunk_id", ""),
-            "title": c.get("title") or c.get("regulation", ""),
+            "title": c.get("title") or c.get("sourceTitle") or c.get("regulation", ""),
             "regulation": c.get("regulation", ""),
+            "regulator": c.get("regulator") or c.get("issuingAuthority") or "",
             "jurisdiction": c.get("jurisdiction", "UK"),
             "section": sec,
             "section_article": sec,
             "url": url,
             "official_source": url,
             "version_date": c.get("version_date", ""),
-            "validation_status": c.get("validation_status", "Approved for RAG Integration - Pending SME Validation"),
-            "is_approved_for_rag": c.get("is_approved_for_rag", False),
+            "relevance_summary": c.get("relevance_summary") or c.get("relevanceSummary") or "",
+            "applicability_rationale": c.get("applicability_rationale") or c.get("applicabilityRationale") or "",
             "formatted_citation": c.get("formatted_citation", ""),
             "project_id": c.get("project_id"),
             "document_id": c.get("document_id"),
             "visibility": c.get("visibility"),
-        })
+            "approval_state": item_state,
+        }
+        if "validation_status" in c and c.get("validation_status") is not None:
+            cit_entry["validation_status"] = c["validation_status"]
+        elif "validationStatus" in c and c.get("validationStatus") is not None:
+            cit_entry["validation_status"] = c["validationStatus"]
+        if isinstance(c.get("is_approved_for_rag"), bool):
+            cit_entry["is_approved_for_rag"] = c["is_approved_for_rag"]
+        elif "is_approved_for_rag" in c:
+            cit_entry["is_approved_for_rag"] = c["is_approved_for_rag"]
+        formatted_citations.append(cit_entry)
 
-    # Format provenance preserving both camelCase and snake_case
+    # Format provenance preserving both camelCase and snake_case and tri-state approval
     formatted_provenance = []
     for p in provenance_raw:
+        if not isinstance(p, dict):
+            continue
         sec = p.get("section_article") or p.get("section") or ""
         src = p.get("official_source") or p.get("officialSource") or ""
         vdate = str(p.get("version_date") or p.get("versionDate") or "")
-        vstatus = p.get("validation_status") or p.get("validationStatus") or "Approved for RAG Integration - Pending SME Validation"
-        formatted_provenance.append({
+        item_state = classify_item_approval(p)
+        raw_vstatus = p.get("validation_status") if p.get("validation_status") is not None else p.get("validationStatus")
+        prov_entry: Dict[str, Any] = {
             "recordId": p.get("record_id") or p.get("recordId") or "",
             "record_id": p.get("record_id") or p.get("recordId") or "",
             "sourceId": p.get("source_id") or p.get("sourceId") or "",
             "source_id": p.get("source_id") or p.get("sourceId") or "",
+            "chunk_id": p.get("chunk_id", ""),
             "section": sec,
             "section_article": sec,
             "officialSource": src,
             "official_source": src,
             "versionDate": vdate,
             "version_date": vdate,
-            "validationStatus": vstatus,
-            "validation_status": vstatus,
-            "is_approved_for_rag": p.get("is_approved_for_rag", False),
             "project_id": p.get("project_id"),
             "document_id": p.get("document_id"),
             "visibility": p.get("visibility"),
-        })
+            "approval_state": item_state,
+        }
+        if raw_vstatus is not None:
+            prov_entry["validationStatus"] = raw_vstatus
+            prov_entry["validation_status"] = raw_vstatus
+        if isinstance(p.get("is_approved_for_rag"), bool):
+            prov_entry["is_approved_for_rag"] = p["is_approved_for_rag"]
+        elif "is_approved_for_rag" in p:
+            prov_entry["is_approved_for_rag"] = p["is_approved_for_rag"]
+        formatted_provenance.append(prov_entry)
 
     # Format conflicts from either comparison differences or conflict findings
     formatted_conflicts = []
@@ -643,28 +882,36 @@ def format_rag_response_for_frontend(
             f"{rag_result.get('disclaimer', '')}"
         )
 
-    # Operational metadata
+    # Operational metadata (DEF-27 unified deterministic governance)
     disclaimer_text = (
         rag_result.get("disclaimer")
         or meta_raw.get("disclaimer")
         or "Grounded AI synthesis derived from statutory corpus. Requires human compliance officer ratification."
     )
 
+    gap_raw = rag_result.get("gap")
+    resolved_gap_type = meta_raw.get("gap_type")
+    if isinstance(gap_raw, dict):
+        resolved_gap_type = gap_raw.get("gap_type") or gap_raw.get("description") or resolved_gap_type
+
     metadata = {
         "retrieved_count": meta_raw.get("retrieved_count", len(retrieved_raw)),
-        "approved_evidence_count": meta_raw.get("approved_evidence_count", 0),
+        "approved_evidence_count": gov["approved_evidence_count"],
+        "unique_evidence_count": gov["unique_evidence_count"],
+        "unapproved_evidence_count": gov["unapproved_evidence_count"],
+        "omitted_approval_evidence_count": gov["omitted_approval_evidence_count"],
+        "approval_state": gov["approval_state"],
         "citation_count": len(formatted_citations),
         "conflict_count": len(formatted_conflicts),
-        "has_gap": meta_raw.get("has_gap", False),
-        "gap_type": meta_raw.get("gap_type"),
-        "requires_human_review": meta_raw.get("requires_human_review", False),
-        "has_candidate_evidence": meta_raw.get("has_candidate_evidence", True),
+        "has_gap": gov["has_gap"],
+        "gap_type": resolved_gap_type,
+        "requires_human_review": gov["requires_human_review"],
+        "has_candidate_evidence": gov["has_candidate_evidence"],
         "disclaimer": disclaimer_text,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     # Format gap ensuring both snake_case and camelCase
-    gap_raw = rag_result.get("gap")
     if gap_raw and isinstance(gap_raw, dict):
         is_gap = bool(gap_raw.get("is_gap") or gap_raw.get("isGapDetected") or meta_raw.get("has_gap", False))
         gap_type = gap_raw.get("gap_type") or gap_raw.get("description") or meta_raw.get("gap_type")
@@ -688,22 +935,37 @@ def format_rag_response_for_frontend(
             "user_safe_message": "",
         }
 
-    # Format retrieved evidence chunks
+    # Format retrieved evidence chunks while preserving omitted vs explicit approval state
     formatted_evidence = []
     for ev in retrieved_raw:
-        formatted_evidence.append({
+        if not isinstance(ev, dict):
+            continue
+        item_state = classify_item_approval(ev)
+        ev_entry: Dict[str, Any] = {
             "chunk_id": ev.get("chunk_id", ""),
-            "content": ev.get("text", ""),
-            "text": ev.get("text", ""),
+            "content": ev.get("text") or ev.get("content") or "",
+            "text": ev.get("text") or ev.get("content") or "",
             "regulation": ev.get("regulation", ""),
-            "section_article": ev.get("section_article", ""),
+            "regulator": ev.get("regulator", ""),
+            "section_article": ev.get("section_article") or ev.get("section") or "",
             "title": ev.get("title", ""),
             "similarity_score": ev.get("similarity_score"),
-            "is_approved_for_rag": ev.get("is_approved_for_rag", False),
             "project_id": ev.get("project_id"),
             "document_id": ev.get("document_id"),
+            "record_id": ev.get("record_id"),
+            "source_id": ev.get("source_id"),
             "visibility": ev.get("visibility"),
-        })
+            "approval_state": item_state,
+        }
+        if ev.get("validation_status") is not None:
+            ev_entry["validation_status"] = ev["validation_status"]
+        elif ev.get("validationStatus") is not None:
+            ev_entry["validation_status"] = ev["validationStatus"]
+        if isinstance(ev.get("is_approved_for_rag"), bool):
+            ev_entry["is_approved_for_rag"] = ev["is_approved_for_rag"]
+        elif "is_approved_for_rag" in ev:
+            ev_entry["is_approved_for_rag"] = ev["is_approved_for_rag"]
+        formatted_evidence.append(ev_entry)
 
     # Format UI-ready findings directly matching Harshini's AiRagFindingsView.jsx
     formatted_findings = []
@@ -754,24 +1016,58 @@ def format_rag_response_for_frontend(
         finding_idx += 1
 
     for cit in formatted_citations:
-        cit_analysis = cit.get("relevanceSummary") or cit.get("applicabilityRationale") or "Verified citation from canonical corpus."
+        cit_title = cit.get("sourceTitle") or cit.get("title") or cit.get("regulation") or "Regulatory Source"
+        cit_auth = cit.get("issuingAuthority") or cit.get("regulator") or "Statutory Authority"
+        cit_url = cit.get("sourceUrl") or cit.get("official_source") or cit.get("url") or ""
+        cit_topic = cit.get("topic") or cit_title
+        cit_state = cit.get("approval_state") or classify_item_approval(cit)
+        cit_verified = (cit_state == APPROVAL_EXPLICIT_APPROVED and not gov["requires_human_review"])
+
+        if cit_verified:
+            cit_human_review = "Verified"
+            default_cit_msg = "Verified citation from approved regulatory corpus."
+            badge_cls = "border-emerald-800/80 bg-emerald-950/40 text-emerald-300"
+            dot_cls = "bg-emerald-400"
+        elif cit_state == APPROVAL_METADATA_OMITTED:
+            cit_human_review = "Pending verification (approval metadata omitted)"
+            default_cit_msg = "Approval metadata omitted — pending compliance verification."
+            badge_cls = "border-yellow-800/80 bg-yellow-950/40 text-yellow-300"
+            dot_cls = "bg-yellow-400"
+        else:
+            cit_human_review = "Needs human review"
+            default_cit_msg = "Candidate/unapproved source — requires human compliance verification."
+            badge_cls = "border-yellow-800/80 bg-yellow-950/40 text-yellow-300"
+            dot_cls = "bg-yellow-400"
+
+        cit_analysis = (
+            cit.get("relevanceSummary")
+            or cit.get("relevance_summary")
+            or cit.get("applicabilityRationale")
+            or cit.get("applicability_rationale")
+            or default_cit_msg
+        )
         formatted_findings.append({
             "id": f"FND-CIT-{finding_idx}",
-            "finding": f"Statutory Evidence: {cit.get('topic') or cit.get('sourceTitle')}",
+            "finding": f"Statutory Evidence: {cit_topic}",
             "type": "Source Grounded",
-            "requirement": cit.get("topic") or "Statutory Compliance",
-            "supportingSource": f"{cit.get('sourceTitle')} ({cit.get('issuingAuthority', 'Statutory')})",
-            "humanReview": "Verified",
+            "requirement": cit_topic or "Statutory Compliance",
+            "supportingSource": f"{cit_title} ({cit_auth})",
+            "humanReview": cit_human_review,
+            "approvalState": cit_state,
             "analysis": cit_analysis,
-            "recommendedAction": "Incorporate into regulatory compliance filing with citation link.",
-            "reviewDetails": f"Grounding rationale: {cit.get('applicabilityRationale') or cit_analysis}. Authority: {cit.get('issuingAuthority')}. URL: {cit.get('sourceUrl')}.",
-            "typeBadge": "border-emerald-800/80 bg-emerald-950/40 text-emerald-300",
-            "typeDetailBadge": "border-emerald-800/80 bg-emerald-950/40 text-emerald-300",
-            "typeDot": "bg-emerald-400",
-            "statusBadge": "border-emerald-800/80 bg-emerald-950/40 text-emerald-300",
-            "detailStatusBadge": "border-emerald-800/80 bg-emerald-950/40 text-emerald-300",
-            "statusDot": "bg-emerald-400",
-            "detailStatusDot": "bg-emerald-400",
+            "recommendedAction": (
+                "Incorporate into regulatory compliance filing with citation link."
+                if cit_verified
+                else "Verify approval status with compliance SME before relying on citation."
+            ),
+            "reviewDetails": f"Grounding rationale: {cit.get('applicabilityRationale') or cit.get('applicability_rationale') or cit_analysis}. Authority: {cit_auth}. URL: {cit_url}.",
+            "typeBadge": badge_cls,
+            "typeDetailBadge": badge_cls,
+            "typeDot": dot_cls,
+            "statusBadge": badge_cls,
+            "detailStatusBadge": badge_cls,
+            "statusDot": dot_cls,
+            "detailStatusDot": dot_cls,
         })
         finding_idx += 1
 

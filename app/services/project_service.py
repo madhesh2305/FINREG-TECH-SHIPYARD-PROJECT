@@ -443,29 +443,34 @@ def delete_project(db: Session, project_id: Union[int, str], actor: User) -> dic
     from app.security.rag_lock_manager import project_coordination_lock
     from app.services.rag_service import RAGServiceClient
 
-    project = get_project_by_id(db, project_id)
-    if project.status == "DISABLED":
-        raise ForbiddenError(f"Project '{project.project_code}' is disabled by administration and cannot be deleted.")
+    initial_project = get_project_by_id(db, project_id)
+    pid = int(initial_project.project_id)
 
-    pid = project.project_id
-    pcode = project.project_code
-    pname = project.project_name
+    with project_coordination_lock(db, pid, session_scoped=True):
+        db.expire_all()
+        project = db.query(Project).filter(Project.project_id == pid).first()
+        if not project:
+            raise NotFoundError(f"Project '{project_id}' not found")
+        if project.status == "DISABLED":
+            raise ForbiddenError(f"Project '{project.project_code}' is disabled by administration and cannot be deleted.")
 
-    # Defense-in-depth: Verify actor is an active project OWNER or creator
-    is_owner = (
-        db.query(ProjectMember)
-        .filter(
-            ProjectMember.project_id == pid,
-            ProjectMember.user_id == actor.user_id,
-            ProjectMember.service_role == "OWNER",
-            ProjectMember.member_status == "ACTIVE",
-        )
-        .first()
-    ) is not None or project.created_by == actor.user_id
-    if not is_owner:
-        raise ForbiddenError("Only the project owner may delete this project.")
+        pcode = project.project_code
+        pname = project.project_name
 
-    with project_coordination_lock(db, pid):
+        # Defense-in-depth: Verify actor is an active project OWNER or creator inside the project lock
+        is_owner = (
+            db.query(ProjectMember)
+            .filter(
+                ProjectMember.project_id == pid,
+                ProjectMember.user_id == actor.user_id,
+                ProjectMember.service_role == "OWNER",
+                ProjectMember.member_status == "ACTIVE",
+            )
+            .first()
+        ) is not None or project.created_by == actor.user_id
+        if not is_owner:
+            raise ForbiddenError("Only the project owner may delete this project.")
+
         # Phase 1: Commit durable project deletion tombstone before calling :8001
         fence_epoch = record_revocation_tombstone_project(
             db=db,

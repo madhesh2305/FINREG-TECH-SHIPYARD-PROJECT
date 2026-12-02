@@ -36,6 +36,8 @@ from app.models.identity import User
 from app.services.ai_service import retrieve_grounded_sources
 from app.services.rag_service import (
     StaleAuthorizationError,
+    classify_item_approval,
+    evaluate_def27_governance,
     get_rag_service_client,
     format_rag_response_for_frontend,
 )
@@ -222,6 +224,142 @@ def rag_service_health():
     }
 
 
+def _preserve_tri_state_items(items: Any) -> List[Any]:
+    """Preserve explicit vs omitted approval metadata without coercing omitted values to False."""
+    if not isinstance(items, list):
+        return []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item["approval_state"] = classify_item_approval(item)
+        if "is_approved_for_rag" in item and isinstance(item["is_approved_for_rag"], bool):
+            item["is_approved_for_rag"] = bool(item["is_approved_for_rag"])
+    return items
+
+
+def _apply_def27_response_governance(
+    formatted: Dict[str, Any],
+    *,
+    is_comparison: bool = False,
+) -> Dict[str, Any]:
+    """Ensure shared DEF-27 governance fields without writing DB review tasks."""
+    meta = formatted.setdefault("metadata", {})
+    req_review = True if is_comparison else bool(meta.get("requires_human_review", True))
+    meta["requires_human_review"] = req_review
+    formatted["human_verification_required"] = req_review
+    if is_comparison:
+        formatted["human_review_required"] = True
+        formatted["decision"] = None
+    if req_review:
+        formatted["user_message"] = "Insufficient approved evidence — human verification required."
+    return formatted
+
+
+def persist_def27_human_review_task(
+    *,
+    db: Session,
+    authz_ctx: GatewayAuthzContext,
+    query_text: str,
+    raw_response: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Persist or update a deduplicated DEF-27 ConflictGap + AIAnalysis exclusively for /query.
+
+    Uses a single transaction under project_coordination_lock with zero intermediate commits so
+    PostgreSQL pg_advisory_xact_lock serializes across backend workers cleanly.
+    """
+    if authz_ctx.project is None:
+        return None
+
+    from app.security.rag_lock_manager import project_coordination_lock
+
+    target_project_id = int(authz_ctx.verified_project_id or authz_ctx.project.project_id)
+    canonical_query = " ".join(query_text.split()).lower()
+
+    # Ensure prior read-only snapshot closes cleanly before acquiring the PG advisory xact lock
+    if not db.new and not db.dirty and not db.deleted:
+        db.rollback()
+
+    with project_coordination_lock(db, target_project_id):
+        from sqlalchemy.orm.exc import ObjectDeletedError
+
+        db.expire_all()
+        still_exists = (
+            db.query(Project.project_id)
+            .filter(Project.project_id == target_project_id)
+            .first()
+        )
+        if still_exists is None:
+            _raise_for_post_authz_failure("PROJECT_REVOKED")
+        try:
+            ok, reason = verify_post_retrieval_authorization(db, authz_ctx, raw_response)
+        except ObjectDeletedError:
+            _raise_for_post_authz_failure("PROJECT_REVOKED")
+        if not ok:
+            _raise_for_post_authz_failure(reason or "PROJECT_REVOKED")
+
+        open_rows = (
+            db.query(ConflictGap, AIAnalysis)
+            .join(AIAnalysis, ConflictGap.analysis_id == AIAnalysis.analysis_id)
+            .filter(
+                ConflictGap.project_id == target_project_id,
+                ConflictGap.issue_type == "GAP",
+                ConflictGap.review_status.in_(["OPEN", "UNDER_REVIEW"]),
+                AIAnalysis.analysis_type == "RAG_VERIFICATION_ROUTING",
+            )
+            .order_by(ConflictGap.conflict_gap_id.asc())
+            .all()
+        )
+        existing_gap = next(
+            (
+                gap_row
+                for gap_row, an_row in open_rows
+                if " ".join((an_row.prompt_text or "").split()).lower() == canonical_query
+            ),
+            None,
+        )
+
+        if existing_gap is None:
+            analysis = AIAnalysis(
+                project_id=target_project_id,
+                analysis_type="RAG_VERIFICATION_ROUTING",
+                prompt_text=query_text,
+                output_summary="Insufficient approved evidence found; routed to human compliance verification.",
+                model_name="finreg-rag-engine",
+                analysis_status="COMPLETED",
+            )
+            db.add(analysis)
+            db.flush()
+
+            gap = ConflictGap(
+                analysis_id=analysis.analysis_id,
+                project_id=target_project_id,
+                issue_type="GAP",
+                title=f"Evidence Gap: {query_text[:60]}",
+                description=f"Query '{query_text}' lacked approved regulatory citations. Routed to human compliance expert for review and verification.",
+                severity="MEDIUM",
+                review_status="OPEN",
+            )
+            db.add(gap)
+            db.commit()
+            db.refresh(gap)
+            existing_gap = gap
+        else:
+            existing_gap.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(existing_gap)
+
+        return {
+            "conflict_gap_id": existing_gap.conflict_gap_id,
+            "issue_type": existing_gap.issue_type,
+            "title": existing_gap.title,
+            "description": existing_gap.description,
+            "review_status": existing_gap.review_status,
+            "severity": existing_gap.severity,
+            "project_id": str(target_project_id),
+            "created_at": existing_gap.created_at.isoformat(),
+        }
+
+
 @router.post(
     "/rag/compare",
     status_code=status.HTTP_200_OK,
@@ -245,11 +383,20 @@ def compare_advisor_advice(
         context=payload.context,
     )
     project = authz_ctx.project
-    return format_rag_response_for_frontend(
+    formatted = format_rag_response_for_frontend(
         raw_comp,
         query_text=f"Comparison: {payload.advisor_1.advisor_name or 'Advisor 1'} vs {payload.advisor_2.advisor_name or 'Advisor 2'}",
         project_id=project.project_id if project else None,
     )
+    if raw_comp.get("comparison_id"):
+        formatted["comparison_id"] = raw_comp["comparison_id"]
+    if raw_comp.get("advisor_1"):
+        formatted["advisor_1"] = raw_comp["advisor_1"]
+    if raw_comp.get("advisor_2"):
+        formatted["advisor_2"] = raw_comp["advisor_2"]
+    if "differences" in raw_comp:
+        formatted["differences"] = raw_comp["differences"]
+    return _apply_def27_response_governance(formatted, is_comparison=True)
 
 
 @router.post(
@@ -282,40 +429,24 @@ def analyze_rag(
 
     # Project Advice Comparison (from verified same-project DB records when 2+ advice IDs requested)
     if project and payload.advisor_advice_ids and len(payload.advisor_advice_ids) >= 2:
-        from app.security.rag_gateway_guard import _parse_numeric_advice_id
-        adv_ids = [
-            pid for pid in (_parse_numeric_advice_id(x) for x in payload.advisor_advice_ids[:2]) if pid is not None
-        ]
-        adv_records = db.query(Advice).filter(
-            Advice.project_id == project.project_id,
-            Advice.advice_id.in_(adv_ids)
-        ).all()
-
-        if len(adv_records) >= 2:
-            a1, a2 = adv_records[0], adv_records[1]
-            advisor_1 = {
-                "advice_id": f"ADV-{a1.advice_id}",
-                "advisor_name": f"Advisor Profile {a1.advisor_profile_id}",
-                "advice_text": a1.advice_text or a1.recommendation or a1.title,
-                "source_reference": a1.title,
-            }
-            advisor_2 = {
-                "advice_id": f"ADV-{a2.advice_id}",
-                "advisor_name": f"Advisor Profile {a2.advisor_profile_id}",
-                "advice_text": a2.advice_text or a2.recommendation or a2.title,
-                "source_reference": a2.title,
-            }
-            _, raw_comp = _execute_guarded_compare(
-                db=db,
-                current_user=current_user,
-                raw_project_id=target_pid,
-                advisor_1=advisor_1,
-                advisor_2=advisor_2,
-                comparison_id=f"CMP-{uuid.uuid4().hex[:6].upper()}",
-                requirement_ids=payload.requirement_ids,
-                context=payload.context,
-            )
-            return format_rag_response_for_frontend(raw_comp, query_text=query_text, project_id=project.project_id)
+        advisor_1 = _resolve_compare_advisor_record(db, project, str(payload.advisor_advice_ids[0]))
+        advisor_2 = _resolve_compare_advisor_record(db, project, str(payload.advisor_advice_ids[1]))
+        if str(advisor_1.get("advice_id") or "").upper() == str(advisor_2.get("advice_id") or "").upper():
+            raise ValidationError("Select two distinct advisor advice records to compare.")
+        _, raw_comp = _execute_guarded_compare(
+            db=db,
+            current_user=current_user,
+            raw_project_id=target_pid,
+            advisor_1=advisor_1,
+            advisor_2=advisor_2,
+            comparison_id=f"CMP-{uuid.uuid4().hex[:6].upper()}",
+            requirement_ids=payload.requirement_ids,
+            context=payload.context,
+        )
+        formatted_comp = format_rag_response_for_frontend(
+            raw_comp, query_text=query_text, project_id=project.project_id
+        )
+        return _apply_def27_response_governance(formatted_comp, is_comparison=True)
 
     # Standard Grounded Regulatory RAG Query with Barrier 3 Post-Verification
     authz_ctx, raw_response = _execute_guarded_query(
@@ -328,11 +459,12 @@ def analyze_rag(
         advisor_advice_ids=payload.advisor_advice_ids,
         context=payload.context,
     )
-    return format_rag_response_for_frontend(
+    formatted = format_rag_response_for_frontend(
         raw_response,
         query_text=query_text,
         project_id=authz_ctx.project.project_id if authz_ctx.project else None,
     )
+    return _apply_def27_response_governance(formatted, is_comparison=False)
 
 
 @router.post(
@@ -370,26 +502,19 @@ def rag_query_endpoint(
     )
     project = authz_ctx.project
 
-    # Ensure boolean approval flags on citations, evidence chunks, and provenance
-    citations = raw_response.get("citations", [])
-    for c in citations:
-        c["is_approved_for_rag"] = bool(c.get("is_approved_for_rag", False))
-
-    retrieved = raw_response.get("retrieved_evidence", [])
-    for ev in retrieved:
-        ev["is_approved_for_rag"] = bool(ev.get("is_approved_for_rag", False))
-
-    provenance = raw_response.get("provenance", [])
-    for p in provenance:
-        p["is_approved_for_rag"] = bool(p.get("is_approved_for_rag", False))
+    # Preserve tri-state approval flags cleanly without converting omitted metadata to False
+    citations = _preserve_tri_state_items(raw_response.get("citations", []))
+    retrieved = _preserve_tri_state_items(raw_response.get("retrieved_evidence", []))
+    provenance = _preserve_tri_state_items(raw_response.get("provenance", []))
 
     # Relationship Types: Label complementary regulations as conflict_type: "OVERLAP"
-    conflicts = raw_response.get("conflicts", [])
+    conflicts = _preserve_tri_state_items(raw_response.get("conflicts", []))
     for conf in conflicts:
+        if not isinstance(conf, dict):
+            continue
         rel_str = str(conf.get("relationship", "")).lower()
         if "overlap" in rel_str or "complementary" in rel_str or conf.get("conflict_type") in ("COMPLEMENTARY", "COMPATIBLE", None, ""):
             conf["conflict_type"] = "OVERLAP"
-        conf["is_approved_for_rag"] = bool(conf.get("is_approved_for_rag", False))
 
     # Also build UI-ready findings for full compatibility with Harshini's AiRagFindingsView.jsx
     formatted = format_rag_response_for_frontend(
@@ -410,95 +535,33 @@ def rag_query_endpoint(
     result["conflicts"] = conflicts
     result["retrieved_evidence"] = retrieved
 
-    # Metadata count synchronization per spec
-    meta = raw_response.get("metadata", {}) or {}
+    gov = evaluate_def27_governance(result, is_comparison=False)
+
+    # Metadata count synchronization using deduplicated DEF-27 governance evaluation
+    meta = dict(raw_response.get("metadata", {}) or {})
     meta["retrieved_count"] = len(retrieved)
-    meta["approved_evidence_count"] = sum(1 for ev in retrieved if ev.get("is_approved_for_rag") is True)
+    meta["approved_evidence_count"] = gov["approved_evidence_count"]
+    meta["unique_evidence_count"] = gov["unique_evidence_count"]
+    meta["unapproved_evidence_count"] = gov["unapproved_evidence_count"]
+    meta["omitted_approval_evidence_count"] = gov["omitted_approval_evidence_count"]
+    meta["approval_state"] = gov["approval_state"]
     meta["citation_count"] = len(citations)
     meta["conflict_count"] = len(conflicts)
+    meta["has_gap"] = gov["has_gap"]
+    meta["has_candidate_evidence"] = gov["has_candidate_evidence"]
 
-    # DEF-27: If no approved resource found, or evidence gap exists, route to human verification
-    is_gap_or_unapproved = (
-        meta["approved_evidence_count"] == 0
-        or result["status"] in ("INSUFFICIENT_EVIDENCE", "OUT_OF_SCOPE")
-        or not result["grounded"]
-        or (result.get("gap") and result["gap"].get("is_gap"))
-    )
-
-    if is_gap_or_unapproved:
+    if gov["requires_human_review"]:
         meta["requires_human_review"] = True
         result["human_verification_required"] = True
         result["user_message"] = "Insufficient approved evidence — human verification required."
-
-        # Persist human verification task ONLY inside an authorized active project (never Project 1 fallback!)
-        if project is not None:
-            from app.security.rag_lock_manager import project_coordination_lock
-
-            target_project_id = project.project_id
-            with project_coordination_lock(db, target_project_id):
-                db.expire_all()
-                still_exists = (
-                    db.query(Project.project_id)
-                    .filter(Project.project_id == target_project_id)
-                    .first()
-                )
-                ok, reason = verify_post_retrieval_authorization(db, authz_ctx, raw_response)
-                if not ok or still_exists is None:
-                    _raise_for_post_authz_failure(reason or "PROJECT_REVOKED")
-
-                existing_gap = (
-                    db.query(ConflictGap)
-                    .filter(
-                        ConflictGap.project_id == target_project_id,
-                        ConflictGap.title.ilike(f"%{query_text[:40]}%"),
-                        ConflictGap.review_status.in_(["OPEN", "UNDER_REVIEW"])
-                    )
-                    .first()
-                )
-
-                if not existing_gap:
-                    analysis = AIAnalysis(
-                        project_id=target_project_id,
-                        analysis_type="RAG_VERIFICATION_ROUTING",
-                        prompt_text=query_text,
-                        output_summary="Insufficient approved evidence found; routed to human compliance verification.",
-                        model_name="finreg-rag-engine",
-                        analysis_status="COMPLETED"
-                    )
-                    db.add(analysis)
-                    db.flush()
-
-                    gap = ConflictGap(
-                        analysis_id=analysis.analysis_id,
-                        project_id=target_project_id,
-                        issue_type="GAP",
-                        title=f"Evidence Gap: {query_text[:60]}",
-                        description=f"Query '{query_text}' lacked approved regulatory citations. Routed to human compliance expert for review and verification.",
-                        severity="MEDIUM",
-                        review_status="OPEN"
-                    )
-                    db.add(gap)
-                    db.commit()
-                    db.refresh(gap)
-                    existing_gap = gap
-                else:
-                    existing_gap.updated_at = datetime.now(timezone.utc)
-                    db.commit()
-
-                result["human_review_task"] = {
-                    "conflict_gap_id": existing_gap.conflict_gap_id,
-                    "issue_type": existing_gap.issue_type,
-                    "title": existing_gap.title,
-                    "description": existing_gap.description,
-                    "review_status": existing_gap.review_status,
-                    "severity": existing_gap.severity,
-                    "project_id": str(target_project_id),
-                    "created_at": existing_gap.created_at.isoformat()
-                }
-        else:
-            result["human_review_task"] = None
+        result["human_review_task"] = persist_def27_human_review_task(
+            db=db,
+            authz_ctx=authz_ctx,
+            query_text=query_text,
+            raw_response=raw_response,
+        )
     else:
-        meta["requires_human_review"] = meta.get("requires_human_review", False)
+        meta["requires_human_review"] = False
         result["human_verification_required"] = False
 
     result["metadata"] = meta
@@ -636,20 +699,23 @@ def rag_compare_endpoint(
     raw_comp.setdefault("source_mode", "LIVE_RAG")
     raw_comp.setdefault("service_status", "CONNECTED")
     raw_comp["human_review_required"] = True
+    raw_comp["human_verification_required"] = True
     raw_comp["decision"] = None
 
-    # 3. Approval flags on citations & provenance
-    for c in raw_comp.get("citations", []):
-        c["is_approved_for_rag"] = bool(c.get("is_approved_for_rag", False))
-    for p in raw_comp.get("provenance", []):
-        p["is_approved_for_rag"] = bool(p.get("is_approved_for_rag", False))
+    # 3. Preserve tri-state approval flags on citations, provenance & relationships without coercing omitted values
+    raw_comp["citations"] = _preserve_tri_state_items(raw_comp.get("citations", []))
+    raw_comp["provenance"] = _preserve_tri_state_items(raw_comp.get("provenance", []))
+    raw_comp["retrieved_evidence"] = _preserve_tri_state_items(raw_comp.get("retrieved_evidence", []))
 
     # 4. Complementary regulations labeled as conflict_type: "OVERLAP"
-    for r in raw_comp.get("relationships", []):
+    relationships = _preserve_tri_state_items(raw_comp.get("relationships", []))
+    for r in relationships:
+        if not isinstance(r, dict):
+            continue
         rel_str = str(r.get("relationship", "")).lower()
         if "overlap" in rel_str or "complementary" in rel_str or r.get("conflict_type") in ("COMPLEMENTARY", "COMPATIBLE", None, ""):
             r["conflict_type"] = "OVERLAP"
-        r["is_approved_for_rag"] = bool(r.get("is_approved_for_rag", False))
+    raw_comp["relationships"] = relationships
 
     # 5. Ensure traceability object is populated
     if not raw_comp.get("traceability"):
@@ -662,7 +728,7 @@ def rag_compare_endpoint(
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
-    # 6. Ensure UI-formatted conflicts and findings for seamless frontend rendering
+    # 6. Ensure UI-formatted conflicts, findings & DEF-27 metadata for seamless frontend rendering
     formatted = format_rag_response_for_frontend(
         raw_comp,
         query_text=f"Comparison: {adv_1_dict.get('advisor_name', 'Advisor 1')} vs {adv_2_dict.get('advisor_name', 'Advisor 2')}",
@@ -670,7 +736,9 @@ def rag_compare_endpoint(
     )
     raw_comp["conflicts"] = formatted.get("conflicts", [])
     raw_comp["findings"] = formatted.get("findings", [])
-    raw_comp["metadata"] = formatted.get("metadata", {})
+    meta = dict(formatted.get("metadata", {}))
+    meta["requires_human_review"] = True
+    raw_comp["metadata"] = meta
 
     return raw_comp
 
