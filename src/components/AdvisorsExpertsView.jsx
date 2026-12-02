@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Check, CheckCircle2, ArrowLeft, UserX, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Search, Check, CheckCircle2, ArrowLeft, UserX, RefreshCw } from 'lucide-react';
 import {
   sendAdvisorInvitation,
   cancelAdvisorInvitation,
   getAdvisors,
   getProjectAdvisorInvitations,
+  getLocalAdvisorInvitations,
+  removeLocalAdvisorInvitation,
   getProjectMembers,
 } from '../services/advisorService';
 
@@ -36,7 +38,6 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
     'We would value your review of our control framework and source interpretation.'
   );
   const [isSubmittingInvite, setIsSubmittingInvite] = useState(false);
-  const [inviteModalError, setInviteModalError] = useState(null);
 
   // Master Advisors List loaded live from backend GET /advisors
   const [advisors, setAdvisors] = useState([]);
@@ -44,17 +45,29 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
   const fetchLiveAdvisors = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code || availableProjects[0]?.id || availableProjects[0]?.project_id;
+      const pid = activeProject?.id || activeProject?.project_id || availableProjects[0]?.id || availableProjects[0]?.project_id;
       const [live, invites, members] = await Promise.all([
         getAdvisors(),
-        pid ? getProjectAdvisorInvitations(pid).catch(() => []) : Promise.resolve([]),
+        getProjectAdvisorInvitations(pid).catch(() => []),
         pid ? getProjectMembers(pid).catch(() => []) : Promise.resolve([]),
       ]);
 
-      // ADV-INVITE-06: Strictly use live backend invitation & membership statuses (no stale localStorage merges)
-      const allInvites = Array.isArray(invites) ? invites : [];
+      // ADV-INVITE-02: Prioritize remote backend invitation status over stale local cache
+      const remoteInvites = Array.isArray(invites) ? invites : [];
+      const seenRemoteEmails = new Set(
+        remoteInvites
+          .map((i) => (i.advisor_email || i.email || i.user_email || i.invitee_email || i.advisor?.email || '').toLowerCase().trim())
+          .filter(Boolean)
+      );
 
-      // 1. Accepted invitations
+      const localInvites = getLocalAdvisorInvitations().filter((li) => {
+        const em = (li.advisor_email || li.email || '').toLowerCase().trim();
+        return !seenRemoteEmails.has(em);
+      });
+
+      const allInvites = [...remoteInvites, ...localInvites];
+
+      // 1. Accepted invitations & project assignments
       const acceptedEmails = new Set();
       allInvites.forEach((inv) => {
         const st = (inv.invitation_status || inv.status || inv.state || '').toUpperCase();
@@ -64,6 +77,16 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
           if (em) acceptedEmails.add(em);
         }
       });
+
+      try {
+        const rawAssignments = localStorage.getItem('finreg_advisor_assignments');
+        if (rawAssignments) {
+          const assignments = JSON.parse(rawAssignments);
+          assignments.forEach((a) => {
+            if (a.email) acceptedEmails.add(a.email.toLowerCase().trim());
+          });
+        }
+      } catch (e) {}
 
       // 2. Project members
       const memberEmails = new Set(
@@ -177,12 +200,11 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
   const handleOpenInviteModal = (adv) => {
     if (isLimitReached || adv.isMember || adv.isPending || adv.isInvited) return;
     setModalAdvisor(adv);
-    setModalProject(activeProject?.name || projectOptions[0]?.name || '');
+    setModalProject(projectOptions[0]?.name || activeProject?.name || 'AML Compliance Framework');
     setModalRole('Regulatory Reviewer');
     setModalMessage(
       'We would value your review of our control framework and source interpretation.'
     );
-    setInviteModalError(null);
     setIsInviteModalOpen(true);
   };
 
@@ -194,12 +216,12 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
     const targetProjectObj = projectOptions.find((p) => p.name === modalProject) || activeProject || projectOptions[0];
     const targetProjectId = targetProjectObj?.id || targetProjectObj?.project_id || targetProjectObj?.project_code;
     if (!targetProjectId) {
-      setInviteModalError('No active project selected. Please create or select a project before inviting an advisor.');
+      setToastMsg('No active project selected. Please create or select a project before inviting an advisor.');
+      setTimeout(() => setToastMsg(null), 3500);
       return;
     }
 
     setIsSubmittingInvite(true);
-    setInviteModalError(null);
 
     try {
       // Dispatch invitation via live backend service (only update UI after verified HTTP success)
@@ -213,7 +235,7 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
       const projName = modalProject || targetProjectObj?.name || targetProjectObj?.project_name || 'Compliance Project';
       const invitingBuilderName = builderUser?.name || builderUser?.full_name || targetProjectObj?.owner || targetProjectObj?.owner_name || activeProject?.owner || 'Project Owner';
-      const invitingBuilderEmail = builderUser?.email || '';
+      const invitingBuilderEmail = builderUser?.email || 'builder@gmail.com';
       const invitingBuilderOrg = builderUser?.organization || 'FinRegTech ShipYard';
       const invitingBuilderRole = builderUser?.role || builderUser?.platform_role || 'Builder / Project Owner';
 
@@ -233,17 +255,12 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
       setToastMsg(`Invitation issued to ${modalAdvisor.name}! Status updated to Invited.`);
       setTimeout(() => setToastMsg(null), 3500);
-      setInviteModalError(null);
       setIsInviteModalOpen(false);
       if (onInviteAdvisor) onInviteAdvisor(modalAdvisor);
       await fetchLiveAdvisors();
     } catch (err) {
       console.warn('sendAdvisorInvitation failed:', err);
-      const errMsg = err.message || 'Backend API error';
-      setInviteModalError(
-        `Invitation rejected by server for project ${targetProjectId}: ${errMsg}. Do not retry until authorization is verified.`
-      );
-      setToastMsg(`Invitation failed: ${errMsg}`);
+      setToastMsg(`Invitation failed: ${err.message || 'Backend API error'}`);
       setTimeout(() => setToastMsg(null), 4000);
     } finally {
       setIsSubmittingInvite(false);
@@ -864,16 +881,6 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
             {/* Modal Form */}
             <form onSubmit={handleSendInvitation} className="p-6 space-y-5 text-left">
-              {inviteModalError && (
-                <div className="p-3.5 rounded-xl border border-rose-500/50 bg-rose-950/50 text-rose-200 text-xs flex items-start gap-2.5 animate-fadeIn">
-                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <p className="font-bold text-rose-300">Invitation Request Rejected</p>
-                    <p className="text-slate-300 leading-relaxed">{inviteModalError}</p>
-                  </div>
-                </div>
-              )}
-
               {/* Advisor Limit Pill Badge */}
               <div>
                 <div className="inline-block px-3.5 py-1.5 rounded-xl border border-slate-800 bg-[#1e2026] text-xs font-medium text-slate-400">

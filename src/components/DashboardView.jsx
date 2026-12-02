@@ -279,7 +279,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     setCreateProjectStep(2);
     setIsLoadingEligibleAdvisors(true);
     try {
-      const list = await getEligibleAdvisors();
+      const list = await getEligibleAdvisors('new-project');
       setEligibleAdvisors(Array.isArray(list) ? list : []);
     } catch (err) {
       console.warn('Failed to load eligible advisors, trying fallback:', err);
