@@ -470,6 +470,7 @@ let inFlightLogoutPromise = null;
 
 /**
  * Signs out the current user and completely cleans up session storage
+ * (AUTH-LOGOUT-01: Sends /auth/logout with active Bearer token BEFORE clearing browser storage)
  * (AUTH-04: Prevents duplicate logout calls from sending repeated jti token revocation requests)
  * (Item A-5: Purges all finreg_* keys to prevent cross-account data leakage)
  */
@@ -480,49 +481,50 @@ export async function logoutUser() {
 
   const token = getToken();
 
-  // Clear token immediately from browser storage so no concurrent or subsequent handlers reuse it
-  clearToken();
-  clearApiCache();
-
   inFlightLogoutPromise = (async () => {
     try {
       if (token) {
+        // apiCall attaches Authorization: Bearer <token> synchronously before awaiting fetch
         await apiCall('/auth/logout', 'POST');
       }
     } catch (e) {
-      // Safe to ignore if already revoked by backend or offline
+      // Safe to clear local session if token is already expired or revoked
     } finally {
+      clearToken();
+      clearApiCache();
+      try {
+        // Preserve UI preferences
+        const preservedTheme = localStorage.getItem('theme');
+        const preservedDark = localStorage.getItem('isDarkMode');
+
+        // Collect all keys to remove (all finreg_* and auth/user keys)
+        const keysToRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (
+            key &&
+            (key.startsWith('finreg_') ||
+              key === CURRENT_USER_KEY ||
+              key === 'currentUser' ||
+              key === 'authToken' ||
+              key === 'token' ||
+              key === 'access_token')
+          ) {
+            keysToRemove.push(key);
+          }
+        }
+
+        keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+        // Restore UI theme preferences
+        if (preservedTheme) localStorage.setItem('theme', preservedTheme);
+        if (preservedDark) localStorage.setItem('isDarkMode', preservedDark);
+      } catch (e) {}
       inFlightLogoutPromise = null;
     }
   })();
 
-  try {
-    // Preserve UI preferences
-    const preservedTheme = localStorage.getItem('theme');
-    const preservedDark = localStorage.getItem('isDarkMode');
-
-    // Collect all keys to remove (all finreg_* and auth/user keys)
-    const keysToRemove = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (
-        key &&
-        (key.startsWith('finreg_') ||
-          key === CURRENT_USER_KEY ||
-          key === 'currentUser' ||
-          key === 'authToken' ||
-          key === 'token')
-      ) {
-        keysToRemove.push(key);
-      }
-    }
-
-    keysToRemove.forEach((k) => localStorage.removeItem(k));
-
-    // Restore UI theme preferences
-    if (preservedTheme) localStorage.setItem('theme', preservedTheme);
-    if (preservedDark) localStorage.setItem('isDarkMode', preservedDark);
-  } catch (e) {}
+  return inFlightLogoutPromise;
 }
 
 export function getRegisteredUsers() {

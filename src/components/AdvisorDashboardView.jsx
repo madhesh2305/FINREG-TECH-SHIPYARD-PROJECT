@@ -29,7 +29,12 @@ import {
   getAdvisorInboxInvitations,
   acceptAdvisorInvitation,
 } from '../services/advisorService';
-import { getProjects } from '../services/projectService';
+import {
+  getProjects,
+  getProjectAttachments,
+  openProjectAttachment,
+  downloadProjectAttachment,
+} from '../services/projectService';
 import { getRegulatoryRequirements } from '../services/regulatoryService';
 import { ADVISOR_PROFILES } from './AdvisorExpertiseView';
 
@@ -141,12 +146,14 @@ export default function AdvisorDashboardView({
     activeExpertise ||
     ADVISOR_PROFILES[0]; // Legal Partner
 
-  // Form state for Advice / Review view (DEF-11: start clean/empty for new submissions)
-  const [advisorComments, setAdvisorComments] = useState('');
-  const [recommendation, setRecommendation] = useState('');
-  const [referenceAttachment, setReferenceAttachment] = useState('');
+  // ADV-REQ-STATE-01: Form state scoped per project + requirement ID so text never bleeds across requirements
+  const [adviceDraftsByKey, setAdviceDraftsByKey] = useState({});
   const [adviceSubmitError, setAdviceSubmitError] = useState(null);
   const [isSubmittingAdvice, setIsSubmittingAdvice] = useState(false);
+
+  // Permitted Project Resources loaded from backend attachments (RESOURCE-01)
+  const [projectAttachments, setProjectAttachments] = useState([]);
+  const [openingResourceId, setOpeningResourceId] = useState(null);
 
   const showToast = (msg) => {
     setToastMsg(msg);
@@ -156,7 +163,7 @@ export default function AdvisorDashboardView({
   // Seeded advisor projects initialized to empty array
   const SEEDED_ADVISOR_PROJECTS = [];
 
-  // Live Assigned Projects from PostgreSQL backend (DEF-34 & FE-05)
+  // Live Assigned Projects from PostgreSQL backend (DEF-34 & FE-05 & ADV-INVITE-06)
   const [assignedProjectsFullList, setAssignedProjectsFullList] = useState([]);
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
 
@@ -168,28 +175,70 @@ export default function AdvisorDashboardView({
         getAdvisorInboxInvitations().catch(() => []),
       ]);
 
-      const mapped = Array.isArray(liveProjects) ? liveProjects.map((p) => ({
-        id: p.id || p.project_id,
-        project_id: p.id || p.project_id,
-        name: p.name || `Project ${p.id || p.project_id}`,
-        company: p.company || p.jurisdiction || 'FinRegTech Platform',
-        domain: p.domain || p.type || currentExpertise?.cleanDomain || 'Regulatory Advisory',
-        nextAction: 'Review project requirements & provide compliance guidance',
-        type: p.type || p.project_type || 'AML / CTF',
-        status: p.status || 'In Progress',
-        statusColor: p.status === 'Completed' || p.status === 'Active'
-          ? 'bg-emerald-950/40 text-emerald-400 border-emerald-800/50'
-          : 'bg-amber-950/40 text-amber-400 border-amber-800/50',
-        dotColor: p.status === 'Completed' || p.status === 'Active' ? 'bg-emerald-400' : 'bg-amber-400',
-        owner: p.owner || p.creator_name || 'Project Owner',
-        lastUpdated: p.updated_at
-          ? new Date(p.updated_at).toLocaleDateString('en-GB')
-          : p.created_at
-          ? new Date(p.created_at).toLocaleDateString('en-GB')
-          : 'Recently updated',
-      })) : [];
+      const acceptedIds = new Set();
+      const pendingIds = new Set();
+      if (Array.isArray(liveInvitations)) {
+        for (const inv of liveInvitations) {
+          const pid = String(inv.project_id || inv.projectId || inv.project_code || '');
+          if (!pid) continue;
+          const st = (inv.status || inv.invitation_status || '').toUpperCase();
+          if (st === 'ACCEPTED') {
+            acceptedIds.add(pid);
+          } else if (st === 'PENDING' || st === 'INVITED') {
+            pendingIds.add(pid);
+          }
+        }
+      }
 
-      // Include projects from live accepted invitations without relying on stale localStorage
+      const mapped = Array.isArray(liveProjects)
+        ? liveProjects.map((p) => {
+            const pid = p.id || p.project_id || p.project_code;
+            const pidStr = String(pid || '');
+            // ADV-INVITE-04 / ADV-INVITE-06: Only show Active when invitation acceptance or active membership is confirmed
+            const hasPendingInvite = pendingIds.has(pidStr);
+            const hasAcceptedAccess =
+              !hasPendingInvite &&
+              (acceptedIds.has(pidStr) ||
+                (p.invitation_status || '').toUpperCase() === 'ACCEPTED' ||
+                (p.membership_status || '').toUpperCase() === 'ACTIVE');
+
+            const displayStatus = hasAcceptedAccess
+              ? (p.status || 'Active')
+              : hasPendingInvite
+              ? 'Pending Invitation'
+              : 'Awaiting Acceptance';
+
+            const statusColor = hasAcceptedAccess
+              ? 'bg-emerald-950/40 text-emerald-400 border-emerald-800/50'
+              : 'bg-amber-950/40 text-amber-400 border-amber-800/50';
+            const dotColor = hasAcceptedAccess ? 'bg-emerald-400' : 'bg-amber-400';
+
+            return {
+              id: pid,
+              project_id: p.project_id || pid,
+              name: p.name || `Project ${pid}`,
+              company: p.company || p.jurisdiction || 'FinRegTech Platform',
+              domain: p.domain || p.type || currentExpertise?.cleanDomain || 'Regulatory Advisory',
+              nextAction: hasAcceptedAccess
+                ? 'Review project requirements & provide compliance guidance'
+                : 'Accept project invitation in Invitations tab before submitting advice',
+              type: p.type || p.project_type || 'AML / CTF',
+              status: displayStatus,
+              hasAcceptedAccess,
+              hasPendingInvite,
+              statusColor,
+              dotColor,
+              owner: p.owner || p.creator_name || 'Project Owner',
+              lastUpdated: p.updated_at
+                ? new Date(p.updated_at).toLocaleDateString('en-GB')
+                : p.created_at
+                ? new Date(p.created_at).toLocaleDateString('en-GB')
+                : 'Recently updated',
+            };
+          })
+        : [];
+
+      // Include projects from live accepted invitations not returned by /projects
       const seenIds = new Set(mapped.map((p) => String(p.id || p.project_id)));
       if (Array.isArray(liveInvitations)) {
         for (const inv of liveInvitations) {
@@ -206,9 +255,11 @@ export default function AdvisorDashboardView({
               nextAction: 'Review project requirements & provide compliance guidance',
               type: 'AML / CTF',
               status: 'Active',
+              hasAcceptedAccess: true,
+              hasPendingInvite: false,
               statusColor: 'bg-emerald-950/40 text-emerald-400 border-emerald-800/50',
               dotColor: 'bg-emerald-400',
-              owner: inv.builder_name || inv.inviting_builder || 'Project Builder',
+              owner: inv.builder_name || inv.inviting_builder || 'Project Owner',
               lastUpdated: 'Recently accepted',
             });
           }
@@ -231,8 +282,81 @@ export default function AdvisorDashboardView({
   // Authoritative active project based on selected project or first assigned
   const activeProject =
     assignedProjectsFullList.find((p) => String(p.id) === String(selectedProject)) ||
+    assignedProjectsFullList.find((p) => p.hasAcceptedAccess) ||
     assignedProjectsFullList[0] ||
     null;
+
+  // Key form state by activeProject + selectedRequirement (ADV-REQ-STATE-01)
+  const activeDraftKey = `${activeProject?.id || activeProject?.project_id || 'none'}::${
+    selectedRequirement?.id || selectedRequirement?.code || 'general'
+  }`;
+  const currentDraft = adviceDraftsByKey[activeDraftKey] || {
+    comments: '',
+    recommendation: '',
+    referenceAttachment: '',
+  };
+  const advisorComments = currentDraft.comments;
+  const recommendation = currentDraft.recommendation;
+  const referenceAttachment = currentDraft.referenceAttachment;
+
+  const updateCurrentDraft = (field, value) => {
+    setAdviceDraftsByKey((prev) => ({
+      ...prev,
+      [activeDraftKey]: {
+        ...(prev[activeDraftKey] || { comments: '', recommendation: '', referenceAttachment: '' }),
+        [field]: value,
+      },
+    }));
+  };
+
+  // Clear previous requirement's submit error when switching project or requirement
+  useEffect(() => {
+    setAdviceSubmitError(null);
+  }, [activeDraftKey]);
+
+  // Load real project attachments for Permitted Project Resources (RESOURCE-01)
+  useEffect(() => {
+    let isMounted = true;
+    const pid = activeProject?.id || activeProject?.project_id;
+    if (!pid) {
+      setProjectAttachments([]);
+      return () => {
+        isMounted = false;
+      };
+    }
+    getProjectAttachments(pid)
+      .then((list) => {
+        if (isMounted) setProjectAttachments(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (isMounted) setProjectAttachments([]);
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [activeProject]);
+
+  const handleOpenResource = async (doc) => {
+    const pid = activeProject?.id || activeProject?.project_id;
+    const attId = doc?.attachment_id || doc?.id;
+    if (!pid || !attId) {
+      showToast('Resource unavailable: Document identifier is missing.');
+      return;
+    }
+    setOpeningResourceId(attId);
+    try {
+      await openProjectAttachment(pid, attId);
+    } catch (err) {
+      try {
+        await downloadProjectAttachment(pid, attId, doc?.original_filename || doc?.filename || 'document.pdf');
+        showToast('Resource downloaded successfully.');
+      } catch (dlErr) {
+        showToast(`Failed to open resource: ${dlErr.message || err.message || 'Server error'}`);
+      }
+    } finally {
+      setOpeningResourceId(null);
+    }
+  };
 
   // Real Reviews List loaded live from PostgreSQL backend
   const [reviewsList, setReviewsList] = useState([]);
@@ -302,23 +426,33 @@ export default function AdvisorDashboardView({
       return;
     }
 
-    const targetProjId = activeProject?.id || activeProject?.project_id || (assignedProjectsFullList[0]?.id || assignedProjectsFullList[0]?.project_id);
+    const targetProjObj = activeProject || assignedProjectsFullList.find((p) => p.hasAcceptedAccess) || assignedProjectsFullList[0];
+    const targetProjId = targetProjObj?.id || targetProjObj?.project_id;
     if (!targetProjId) {
       showToast('No active project selected. Please select an assigned project before submitting advice.');
       return;
     }
 
+    if (targetProjObj && !targetProjObj.hasAcceptedAccess) {
+      const msg = 'Invitation acceptance required: You cannot submit regulatory advice until you accept the project invitation.';
+      setAdviceSubmitError(msg);
+      showToast(msg);
+      return;
+    }
+
+    const reqId = selectedRequirement?.id || selectedRequirement?.code || null;
     const reqTitle = selectedRequirement?.title || selectedRequirement?.requirement || 'Advisory Compliance Review';
     const title = reqTitle.length >= 3 ? reqTitle : `Review: ${reqTitle}`;
 
     const apiPayload = {
       title,
+      requirement_id: reqId,
       advice_text: text,
       recommendation: rec,
       assumptions: referenceAttachment.trim() || 'No explicit operational assumptions noted.',
       advice_status: 'SUBMITTED',
-      advisor_name: userName || 'Robert Downey',
-      advisor_email: userEmail || 'doomsday@gmail.com',
+      advisor_name: userName || 'Advisor',
+      advisor_email: userEmail || '',
       advisor_organization: currentExpertise?.name || 'Regulatory Advisory',
       source_links: selectedRequirement?.source_id ? [
         {
@@ -336,10 +470,11 @@ export default function AdvisorDashboardView({
       showToast(`Advice submitted successfully for "${title}"!`);
       await loadProjectAdviceList(targetProjId);
 
-      // Reset Form fields upon verified backend persistence
-      setAdvisorComments('');
-      setRecommendation('');
-      setReferenceAttachment('');
+      // Clear only the current requirement's draft upon verified backend persistence
+      setAdviceDraftsByKey((prev) => ({
+        ...prev,
+        [activeDraftKey]: { comments: '', recommendation: '', referenceAttachment: '' },
+      }));
       setAdviceSubmitError(null);
       setActiveTab('Dashboard');
     } catch (err) {
@@ -374,7 +509,7 @@ export default function AdvisorDashboardView({
 
   // 4 Metric Stat Cards matching media_1791949893756_6c538f7d.png & ADVICE-02
   const submittedCount = reviewsList.filter((r) => r.status === 'Submitted' || r.status === 'Accepted' || r.status === 'Pending Review').length;
-  const assignedCount = assignedProjectsFullList.length;
+  const assignedCount = assignedProjectsFullList.filter((p) => p.hasAcceptedAccess).length;
   const pendingCount = Math.max(0, (assignedCount > 0 ? 1 : 0) - (submittedCount > 0 ? 1 : 0));
   const metricsData = [
     {
@@ -1142,7 +1277,11 @@ export default function AdvisorDashboardView({
                   </button>
 
                   <span className="text-xs font-mono text-slate-500 uppercase tracking-widest block mb-1">
-                    {activeProject?.id ? `PRJ-${activeProject.id}` : ''}
+                    {activeProject?.id
+                      ? String(activeProject.id).startsWith('PRJ-')
+                        ? activeProject.id
+                        : `PRJ-${activeProject.id}`
+                      : ''}
                   </span>
 
                   <div className="flex items-center justify-between gap-4">
@@ -1183,7 +1322,9 @@ export default function AdvisorDashboardView({
                       PERMISSION
                     </span>
                     <p className="text-sm font-semibold text-white">
-                      Requirements, shared resources, and advice submission
+                      {activeProject?.hasAcceptedAccess
+                        ? 'Requirements, shared resources, and advice submission'
+                        : 'Pending invitation acceptance'}
                     </p>
                   </div>
                   <div>
@@ -1191,7 +1332,7 @@ export default function AdvisorDashboardView({
                       LAST UPDATED
                     </span>
                     <p className="text-sm font-semibold text-white">
-                      22 Sep 2026
+                      {activeProject?.lastUpdated || 'Recently'}
                     </p>
                   </div>
                 </div>
@@ -1236,25 +1377,38 @@ export default function AdvisorDashboardView({
                         Next action
                       </h2>
                       <p className="text-xs sm:text-sm text-slate-400 font-normal leading-relaxed mb-6">
-                        {currentExpertise.subtitle} Open the shared Requirements page to submit advice against an exact assigned item.
+                        {activeProject?.hasAcceptedAccess
+                          ? `${currentExpertise.subtitle} Open the shared Requirements page to submit advice against an exact assigned item.`
+                          : 'This project invitation has not been accepted yet. Accept the invitation in Invitations before opening requirements or submitting regulatory advice.'}
                       </p>
                     </div>
                     <div className="pt-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveTab('Requirements');
-                        }}
-                        className="px-5 py-2.5 rounded-md bg-[#e3a63a] hover:bg-[#d6982e] active:scale-[0.99] text-slate-950 font-bold text-xs sm:text-sm transition-all cursor-pointer shadow-md inline-flex items-center gap-1.5"
-                      >
-                        <span>Open Requirements</span>
-                        <span>→</span>
-                      </button>
+                      {activeProject?.hasAcceptedAccess ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('Requirements');
+                          }}
+                          className="px-5 py-2.5 rounded-md bg-[#e3a63a] hover:bg-[#d6982e] active:scale-[0.99] text-slate-950 font-bold text-xs sm:text-sm transition-all cursor-pointer shadow-md inline-flex items-center gap-1.5"
+                        >
+                          <span>Open Requirements</span>
+                          <span>→</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('Invitations')}
+                          className="px-5 py-2.5 rounded-md border border-amber-600/60 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 font-bold text-xs sm:text-sm transition-all cursor-pointer inline-flex items-center gap-1.5"
+                        >
+                          <span>Review in Invitations</span>
+                          <span>→</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                {/* Bottom Card: Permitted Project Resources matching Image 2 */}
+                {/* Bottom Card: Permitted Project Resources wired to real backend attachments (RESOURCE-01) */}
                 <div className="rounded-2xl border border-slate-800/90 bg-[#131519] p-6 shadow-lg text-left">
                   <span className="text-[10px] font-mono font-bold tracking-widest text-slate-500 uppercase block mb-1">
                     PERMITTED PROJECT RESOURCES
@@ -1262,31 +1416,51 @@ export default function AdvisorDashboardView({
                   <h2 className="text-base sm:text-lg font-bold tracking-tight text-white mb-4">
                     Documents and supporting references
                   </h2>
-                  <div className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5">
-                      <div className="w-10 h-10 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-400 flex items-center justify-center shrink-0">
-                        <FileText className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <p className="font-bold text-white text-xs sm:text-sm">
-                          {selectedProject?.name ? `${selectedProject.name} Documentation` : 'Project Services Documentation'}
-                        </p>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          {selectedProject?.name || 'Project'} · Permitted advisory reference documents
-                        </p>
-                        <p className="text-[11px] text-slate-500 mt-0.5">
-                          Shared project reference
-                        </p>
-                      </div>
+                  {!activeProject?.hasAcceptedAccess ? (
+                    <div className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 text-xs text-slate-400">
+                      Permitted documents will become accessible after accepting the project invitation.
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => showToast('Viewing Project Services Agreement resource...')}
-                      className="text-xs sm:text-sm font-semibold text-slate-300 hover:text-white cursor-pointer transition-colors shrink-0"
-                    >
-                      View Resource
-                    </button>
-                  </div>
+                  ) : projectAttachments.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 text-xs text-slate-400">
+                      No supporting PDF documents have been uploaded for this project yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {projectAttachments.map((doc, idx) => {
+                        const attId = doc.attachment_id || doc.id;
+                        const filename = doc.original_filename || doc.filename || doc.name || 'Supporting Document.pdf';
+                        return (
+                          <div key={attId || idx} className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 flex items-center justify-between gap-4">
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div className="w-10 h-10 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-400 flex items-center justify-center shrink-0">
+                                <FileText className="w-5 h-5" />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="font-bold text-white text-xs sm:text-sm truncate">
+                                  {filename}
+                                </p>
+                                <p className="text-xs text-slate-400 mt-0.5">
+                                  {activeProject?.name || 'Project'} · Permitted advisory reference document
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                                  {(doc.file_size || doc.size) ? `${((doc.file_size || doc.size) / 1024).toFixed(1)} KB` : 'PDF Document'}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={openingResourceId === attId}
+                              onClick={() => handleOpenResource(doc)}
+                              className="text-xs sm:text-sm font-semibold text-amber-400 hover:text-amber-300 disabled:opacity-50 cursor-pointer transition-colors shrink-0 inline-flex items-center gap-1.5"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>{openingResourceId === attId ? 'Opening...' : 'View Resource'}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1435,18 +1609,21 @@ export default function AdvisorDashboardView({
                             <td className="py-4 px-4 text-right">
                               <button
                                 type="button"
+                                disabled={!activeProject?.hasAcceptedAccess}
                                 onClick={() => {
+                                  if (!activeProject?.hasAcceptedAccess) {
+                                    showToast('Accept the project invitation first before reviewing requirements.');
+                                    return;
+                                  }
                                   setSelectedRequirement(req);
                                   if (activeProject?.id) {
                                     setSelectedProject(activeProject.id);
-                                  } else if (assignedProjectsFullList[0]?.id) {
-                                    setSelectedProject(assignedProjectsFullList[0].id);
                                   }
                                   setActiveTab('My Advice & Reviews');
                                 }}
-                                className="px-4 py-1.5 rounded-md border border-slate-700/80 bg-[#1e222a] hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
+                                className="px-4 py-1.5 rounded-md border border-slate-700/80 bg-[#1e222a] hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
                               >
-                                Review
+                                {activeProject?.hasAcceptedAccess ? 'Review' : 'Acceptance Required'}
                               </button>
                             </td>
                           </tr>
@@ -1541,7 +1718,7 @@ export default function AdvisorDashboardView({
                   </div>
                 )}
 
-                {/* Form Fields matching screenshots */}
+                {/* Form Fields matching screenshots (state isolated per project + requirement) */}
                 <div className="space-y-6 pt-1">
                   {/* Field 1: Advisor Comments & Rationale */}
                   <div>
@@ -1551,7 +1728,7 @@ export default function AdvisorDashboardView({
                     <textarea
                       rows={4}
                       value={advisorComments}
-                      onChange={(e) => setAdvisorComments(e.target.value)}
+                      onChange={(e) => updateCurrentDraft('comments', e.target.value)}
                       placeholder="Enter your independent advisory comments, control evaluation, and compliance rationale..."
                       className="w-full bg-[#0c0e12] border border-slate-800 rounded-md p-4 text-xs sm:text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500/60 transition-colors resize-y leading-relaxed"
                     />
@@ -1565,7 +1742,7 @@ export default function AdvisorDashboardView({
                     <textarea
                       rows={4}
                       value={recommendation}
-                      onChange={(e) => setRecommendation(e.target.value)}
+                      onChange={(e) => updateCurrentDraft('recommendation', e.target.value)}
                       placeholder="Specify concrete remediation recommendations or sign-off conditions..."
                       className="w-full bg-[#0c0e12] border border-slate-800 rounded-md p-4 text-xs sm:text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500/60 transition-colors resize-y leading-relaxed"
                     />
@@ -1579,18 +1756,22 @@ export default function AdvisorDashboardView({
                     <input
                       type="text"
                       value={referenceAttachment}
-                      onChange={(e) => setReferenceAttachment(e.target.value)}
+                      onChange={(e) => updateCurrentDraft('referenceAttachment', e.target.value)}
                       placeholder="Optional reference note / attachment name (e.g. EDD-Guidance-Notes.pdf)"
                       className="w-full bg-[#0c0e12] border border-slate-800 rounded-md px-4 py-3 text-xs sm:text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500/60 transition-colors"
                     />
                   </div>
 
                   {/* Action Buttons matching media_1791952687524_9321f5a4.png */}
-                  {(!activeProject?.id && !activeProject?.project_id) && (
+                  {(!activeProject?.id && !activeProject?.project_id) ? (
                     <p className="text-xs text-amber-400 font-semibold text-right pt-2">
                       Please select an active assigned project from the header before submitting advice.
                     </p>
-                  )}
+                  ) : !activeProject?.hasAcceptedAccess ? (
+                    <p className="text-xs text-amber-400 font-semibold text-right pt-2">
+                      Invitation acceptance required before submitting regulatory advice for this project.
+                    </p>
+                  ) : null}
                   <div className="flex items-center justify-end gap-3 pt-4">
                     <button
                       type="button"
@@ -1601,7 +1782,7 @@ export default function AdvisorDashboardView({
                     </button>
                     <button
                       type="button"
-                      disabled={(!activeProject?.id && !activeProject?.project_id) || isSubmittingAdvice}
+                      disabled={(!activeProject?.id && !activeProject?.project_id) || !activeProject?.hasAcceptedAccess || isSubmittingAdvice}
                       onClick={handleSubmitAdvice}
                       className="px-6 py-2.5 rounded-md bg-[#e59b3c] hover:bg-[#d68a2b] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-slate-950 text-xs sm:text-sm font-bold cursor-pointer transition-colors shadow-md flex items-center gap-2"
                     >
