@@ -21,13 +21,14 @@ export async function checkRAGHealth() {
  * Live Gateway Request to ShipYard Backend (Port 8000)
  * DEF-FE-02: Does not hardcode projectId to 1, allowing null for global searches
  */
-export async function submitRegulatoryQuery({ project_id, query }) {
+export async function submitRegulatoryQuery({ project_id, query, scope = null }) {
   const cleanQuery = (query || '').trim();
   if (!cleanQuery) {
     throw new Error('Please enter a regulatory question.');
   }
 
   const pid = project_id && project_id !== 'null' && project_id !== 'undefined' ? project_id : null;
+  const normalizedScope = scope || (pid ? 'tenant_only' : 'public');
 
   // Live Gateway Request to ShipYard Backend
   const payload = {
@@ -35,6 +36,7 @@ export async function submitRegulatoryQuery({ project_id, query }) {
     projectId: pid,
     context: {
       jurisdiction: 'UK',
+      scope: normalizedScope,
     },
   };
 
@@ -91,6 +93,15 @@ export async function compareAdvisorPositions({
   };
 }
 
+const HRQ_STATUS_MAP = {
+  APPROVED: 'RESOLVED',
+  RESOLVED: 'RESOLVED',
+  REJECTED: 'DISMISSED',
+  DISMISSED: 'DISMISSED',
+  OPEN: 'OPEN',
+  UNDER_REVIEW: 'UNDER_REVIEW',
+};
+
 /**
  * Item A-2: Human Review Endpoints matching Backend routes:
  * GET /api/v1/projects/{projectId}/human-reviews
@@ -99,13 +110,8 @@ export async function compareAdvisorPositions({
 export async function getHumanReviews(projectId = null) {
   const pid = typeof projectId === 'object' ? (projectId?.id || projectId?.project_id) : projectId;
   if (!pid || pid === 'null' || pid === 'undefined') return [];
-  try {
-    const data = await apiCall(`/projects/${pid}/human-reviews`, 'GET');
-    return Array.isArray(data) ? data : (data?.reviews || []);
-  } catch (err) {
-    console.warn(`[ragService] GET /projects/${pid}/human-reviews failed:`, err.message);
-    return [];
-  }
+  const data = await apiCall(`/projects/${pid}/human-reviews`, 'GET');
+  return Array.isArray(data) ? data : (data?.reviews || []);
 }
 
 /**
@@ -127,8 +133,12 @@ export async function resolveHumanReview(arg1, arg2, arg3, arg4) {
   }
 
   const pid = typeof projectId === 'object' ? (projectId?.id || projectId?.project_id) : projectId;
-  const rid = typeof reviewId === 'object' ? (reviewId?.id || reviewId?.review_id) : reviewId;
-  const statusVal = (decision || 'APPROVED').toUpperCase();
+  const rid =
+    typeof reviewId === 'object'
+      ? (reviewId?.conflict_gap_id || reviewId?.review_id || reviewId?.id)
+      : reviewId;
+  const rawDecision = String(decision || 'RESOLVED').trim().toUpperCase();
+  const statusVal = HRQ_STATUS_MAP[rawDecision] || 'RESOLVED';
 
   // Payload matching backend expectation: review_status & resolution_notes
   const payload = {
