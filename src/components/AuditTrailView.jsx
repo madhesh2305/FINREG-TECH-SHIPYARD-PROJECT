@@ -15,41 +15,61 @@ export default function AuditTrailView({ isDarkMode, events = [], projectId, act
 
   // Master Audit Trail items
   const [auditEvents, setAuditEvents] = useState(events);
+  const [auditError, setAuditError] = useState(null);
+
+  const normalizeAuditRow = (evt, idx, fallbackPid = null) => ({
+    id: evt.id || evt.audit_event_id || evt.event_id || idx,
+    dateTime: evt.dateTime || evt.timestamp || (evt.created_at ? new Date(evt.created_at).toLocaleString() : 'Recent'),
+    user: evt.actor_email || evt.actor_name || evt.user_email || evt.user || 'system@finreg.internal',
+    role: evt.actor_role || evt.role || 'System',
+    eventType: evt.event_type || evt.eventType || 'PROJECT_EVENT',
+    action: evt.action || evt.event_type || 'Audit Action',
+    relatedProject: evt.relatedProject || evt.project_code || evt.project_name || evt.project_id || fallbackPid || 'Platform System',
+    result: evt.result || evt.status || 'Recorded',
+    resultType: (evt.result || evt.status || '').toLowerCase() === 'failed' ? 'error' : 'recorded',
+    description:
+      evt.event_description ||
+      evt.relevantDetails ||
+      evt.description ||
+      evt.details ||
+      evt.action ||
+      'Project audit event logged.',
+  });
 
   useEffect(() => {
-    const targetPid = projectId || activeProject?.id || activeProject?.project_id;
+    let isMounted = true;
+    const targetPid = projectId || activeProject?.project_id || activeProject?.id || null;
+    setAuditError(null);
+
     if (targetPid) {
       getProjectAuditEvents(targetPid)
         .then((data) => {
-          if (Array.isArray(data)) {
-            setAuditEvents(
-              data.map((evt, idx) => ({
-                id: evt.id || evt.event_id || idx,
-                dateTime: evt.created_at ? new Date(evt.created_at).toLocaleString() : (evt.dateTime || 'Recent'),
-                user: evt.actor_email || evt.user_email || evt.user || 'system@finreg.internal',
-                role: evt.actor_role || evt.role || 'System',
-                eventType: evt.event_type || evt.eventType || 'PROJECT_EVENT',
-                action: evt.action || evt.event_type || 'Audit Action',
-                relatedProject: evt.project_name || evt.project_id || targetPid,
-                result: evt.status || 'Recorded',
-                resultType: (evt.status || '').toLowerCase() === 'failed' ? 'error' : 'recorded',
-                description: evt.description || evt.details || evt.action || 'Project audit event logged.',
-              }))
-            );
-          } else {
-            setAuditEvents([]);
-          }
+          if (!isMounted) return;
+          setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx, targetPid)) : []);
         })
-        .catch(() => setAuditEvents([]));
+        .catch((err) => {
+          if (!isMounted) return;
+          setAuditEvents([]);
+          setAuditError(err?.message || 'Unable to load project audit events.');
+        });
     } else if (events && events.length > 0) {
-      setAuditEvents(events);
+      setAuditEvents(events.map((evt, idx) => normalizeAuditRow(evt, idx)));
     } else {
-      getAuditEvents().then((data) => {
-        if (Array.isArray(data) && data.length > 0) {
-          setAuditEvents(data);
-        }
-      });
+      getAuditEvents(null)
+        .then((data) => {
+          if (!isMounted) return;
+          setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx)) : []);
+        })
+        .catch((err) => {
+          if (!isMounted) return;
+          setAuditEvents([]);
+          setAuditError(err?.message || 'Unable to load platform audit events.');
+        });
     }
+
+    return () => {
+      isMounted = false;
+    };
   }, [events, projectId, activeProject]);
 
   const projectOptions = Array.from(
@@ -94,6 +114,12 @@ export default function AuditTrailView({ isDarkMode, events = [], projectId, act
           Immutable chronological record of important workflow and access events.
         </p>
       </div>
+
+      {auditError && (
+        <div className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-500 dark:text-rose-300 font-medium">
+          {auditError}
+        </div>
+      )}
 
       {/* FILTER BAR CONTROLS */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">

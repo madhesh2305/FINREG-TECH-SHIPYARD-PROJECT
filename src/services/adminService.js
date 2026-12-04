@@ -502,12 +502,7 @@ export async function getRolesPermissions() {
 export async function updateUserRole(userId, role, userEmail = null) {
   const normRole = normalizePlatformRole(role);
 
-  let res;
-  try {
-    res = await apiCall(`/admin/users/${userId}/role`, 'PATCH', { role: normRole });
-  } catch (err) {
-    res = await apiCall(`/admin/users/${userId}/role`, 'PUT', { role: normRole });
-  }
+  const res = await apiCall(`/admin/users/${userId}/role`, 'PATCH', { role: normRole });
 
   if (userId) setRoleOverride(userId, normRole);
   if (userEmail) setRoleOverride(userEmail, normRole);

@@ -661,13 +661,6 @@ export async function deleteProjectAttachment(projectId, attachmentId) {
         backendSuccess = true;
       } catch (_) {}
     }
-
-    if (!backendSuccess) {
-      try {
-        await apiCall(`/attachments/${attachmentId}`, 'DELETE');
-        backendSuccess = true;
-      } catch (_) {}
-    }
   }
 
   // Remove from local cache

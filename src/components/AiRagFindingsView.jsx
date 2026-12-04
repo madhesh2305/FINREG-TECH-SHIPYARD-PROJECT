@@ -29,6 +29,7 @@ import {
   getHumanReviews,
   resolveHumanReview,
 } from '../services/ragService';
+import { getProjectAdvice } from '../services/advisorService';
 
 export default function AiRagFindingsView({
   isDarkMode = true,
@@ -55,6 +56,9 @@ export default function AiRagFindingsView({
   const [isComparing, setIsComparing] = useState(false);
   const [compareResult, setCompareResult] = useState(null);
   const [compareTopic, setCompareTopic] = useState('Timing of Customer Due Diligence Verification');
+  const [projectAdviceOptions, setProjectAdviceOptions] = useState([]);
+  const [compareAdvice1Id, setCompareAdvice1Id] = useState('');
+  const [compareAdvice2Id, setCompareAdvice2Id] = useState('');
   const [copiedId, setCopiedId] = useState(null);
   const [expandedChunkId, setExpandedChunkId] = useState(null);
 
@@ -75,12 +79,13 @@ export default function AiRagFindingsView({
     rev?.query || rev?.title || rev?.question || rev?.query_text || rev?.summary || 'Unverified Query Evidence';
   const getReviewReason = (rev) => rev?.reason || rev?.description || '';
 
-  const targetProjectId = activeProject?.id || activeProject?.project_id || 'PRJ-ABC-001';
-  const targetProjectName = activeProject?.name || 'Regulatory Compliance Framework';
+  const targetProjectId = activeProject?.project_id || activeProject?.id || null;
+  const targetProjectBadge = activeProject?.project_code || activeProject?.id || (targetProjectId ? `PRJ-${targetProjectId}` : 'Public Scope');
+  const targetProjectName = activeProject?.name || activeProject?.project_name || 'Global Regulatory Workspace';
   const targetJurisdiction = activeProject?.jurisdiction || 'United Kingdom - FCA';
   const targetRegulatoryArea = activeProject?.type || 'AML / CTF & MLR 2017';
 
-  // 1. Initial health check and load human reviews on mount (on-demand RAG execution)
+  // 1. Initial health check, HRQ, and project advice load on mount
   useEffect(() => {
     let isMounted = true;
     async function init() {
@@ -88,6 +93,17 @@ export default function AiRagFindingsView({
         const health = await checkRAGHealth();
         if (isMounted) setHealthStatus(health);
       } catch (e) {}
+
+      if (!targetProjectId) {
+        if (isMounted) {
+          setHumanReviews([]);
+          setHumanReviewsError(null);
+          setProjectAdviceOptions([]);
+          setCompareAdvice1Id('');
+          setCompareAdvice2Id('');
+        }
+        return;
+      }
 
       // Fetch pending human reviews (DEF-27)
       try {
@@ -102,6 +118,20 @@ export default function AiRagFindingsView({
           setHumanReviewsError(e?.message || 'Unable to load Human Review Queue.');
         }
       }
+
+      // Load project advice items for comparison selector
+      try {
+        const adviceList = await getProjectAdvice(targetProjectId);
+        if (isMounted && Array.isArray(adviceList)) {
+          setProjectAdviceOptions(adviceList);
+          const firstId = adviceList[0]?.advice_id ?? adviceList[0]?.id ?? '';
+          const secondId = adviceList[1]?.advice_id ?? adviceList[1]?.id ?? '';
+          setCompareAdvice1Id(firstId ? String(firstId) : '');
+          setCompareAdvice2Id(secondId ? String(secondId) : '');
+        }
+      } catch (e) {
+        if (isMounted) setProjectAdviceOptions([]);
+      }
     }
 
     init();
@@ -111,6 +141,11 @@ export default function AiRagFindingsView({
   }, [activeProject, targetProjectId]);
 
   const refreshHumanReviews = async () => {
+    if (!targetProjectId) {
+      setHumanReviews([]);
+      setHumanReviewsError(null);
+      return;
+    }
     setIsLoadingReviews(true);
     setHumanReviewsError(null);
     try {
@@ -165,13 +200,18 @@ export default function AiRagFindingsView({
     setIsQuerying(true);
     setQueryError(null);
     try {
+      const scopedProjectId = useTenantScope && targetProjectId ? targetProjectId : null;
       const res = await submitRegulatoryQuery({
-        project_id: useTenantScope ? targetProjectId : null,
+        project_id: scopedProjectId,
         query: queryInput.trim(),
-        scope: useTenantScope ? 'tenant_only' : 'public',
+        scope: scopedProjectId ? 'tenant_only' : 'public',
       });
       setQueryResult(res);
-      if (res?.metadata?.requires_human_review || (res?.status && res.status !== 'GROUNDED')) {
+      const isGroundedStatus =
+        res?.status === 'GROUNDED' ||
+        res?.status === 'SUCCESS' ||
+        (res?.status === 'CONFLICT_DETECTED' && res?.grounded);
+      if (targetProjectId && (res?.metadata?.requires_human_review || !isGroundedStatus)) {
         await refreshHumanReviews();
       }
     } catch (err) {
@@ -184,14 +224,33 @@ export default function AiRagFindingsView({
   // Run Advisor Comparison Handler
   const handleCompareSubmit = async () => {
     if (isComparing) return;
+    if (!compareAdvice1Id || !compareAdvice2Id || String(compareAdvice1Id) === String(compareAdvice2Id)) {
+      setToastMessage({
+        type: 'error',
+        text: 'Select two distinct advisor advice submissions from this project to compare.',
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+      return;
+    }
+
     setIsComparing(true);
     setCompareResult(null);
     try {
+      const adv1 = projectAdviceOptions.find(
+        (a) => String(a.advice_id ?? a.id) === String(compareAdvice1Id)
+      );
+      const adv2 = projectAdviceOptions.find(
+        (a) => String(a.advice_id ?? a.id) === String(compareAdvice2Id)
+      );
       const cmp = await compareAdvisorPositions({
         project_id: targetProjectId,
         topic: compareTopic,
-        advisor_1_id: 'ADV-001',
-        advisor_2_id: 'ADV-002',
+        advisor_1_id: String(compareAdvice1Id),
+        advisor_2_id: String(compareAdvice2Id),
+        advisor_1_name: adv1?.advisor_name || '',
+        advice_1_text: adv1?.advice_text || '',
+        advisor_2_name: adv2?.advisor_name || '',
+        advice_2_text: adv2?.advice_text || '',
       });
       setCompareResult(cmp);
     } catch (err) {
@@ -204,6 +263,18 @@ export default function AiRagFindingsView({
   };
 
   const renderHumanReviewList = (compact = false) => {
+    if (!targetProjectId) {
+      return (
+        <div className="text-center py-8 text-slate-500 text-xs sm:text-sm bg-[#121214] rounded-xl border border-slate-800/60 p-6">
+          <ShieldAlert className="w-8 h-8 text-amber-500/60 mx-auto mb-2" />
+          <p className="font-semibold text-slate-300">No Active Project Selected</p>
+          <p className="text-slate-500 text-xs mt-1">
+            Select or create a project to inspect project-scoped Human Review Queue tasks.
+          </p>
+        </div>
+      );
+    }
+
     if (humanReviewsError) {
       return (
         <div className="p-4 rounded-xl border border-rose-800/80 bg-rose-950/30 text-rose-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -355,7 +426,7 @@ export default function AiRagFindingsView({
           <div className="text-sm font-bold text-white flex items-center gap-2 mt-0.5">
             <span>{targetProjectName}</span>
             <span className="text-xs font-mono px-1.5 py-0.5 rounded bg-slate-800 text-amber-400 border border-slate-700">
-              {targetProjectId}
+              {targetProjectBadge}
             </span>
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 font-medium">
@@ -399,9 +470,6 @@ export default function AiRagFindingsView({
             type="button"
             onClick={() => {
               setActiveTabMode('compare');
-              if (!compareResult && !isComparing) {
-                handleCompareSubmit();
-              }
             }}
             className={`px-5 py-3 text-xs sm:text-sm font-bold flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${
               activeTabMode === 'compare'
@@ -470,15 +538,22 @@ export default function AiRagFindingsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setUseTenantScope(true)}
-                  className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
-                    useTenantScope
-                      ? 'bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
+                  disabled={!targetProjectId}
+                  onClick={() => targetProjectId && setUseTenantScope(true)}
+                  className={`px-3 py-1.5 rounded-md transition-colors ${
+                    !targetProjectId
+                      ? 'opacity-40 cursor-not-allowed text-slate-500'
+                      : useTenantScope
+                      ? 'bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30 cursor-pointer'
+                      : 'text-slate-400 hover:text-slate-200 cursor-pointer'
                   }`}
-                  title={`Scope strictly to active tenant project ${targetProjectId}`}
+                  title={
+                    targetProjectId
+                      ? `Scope strictly to active tenant project ${targetProjectBadge}`
+                      : 'Select a project to query private tenant documents'
+                  }
                 >
-                  Tenant Project ({targetProjectId})
+                  Tenant Project ({targetProjectId ? targetProjectBadge : 'None selected'})
                 </button>
               </div>
             </div>
@@ -518,8 +593,8 @@ export default function AiRagFindingsView({
               {/* Submit Action */}
               <div className="flex items-center justify-between pt-2">
                 <div className="text-[11px] text-slate-500 font-mono">
-                  {useTenantScope ? (
-                    <span>Scoping query to tenant ID: <strong className="text-amber-400">{targetProjectId}</strong></span>
+                  {useTenantScope && targetProjectId ? (
+                    <span>Scoping query to tenant ID: <strong className="text-amber-400">{targetProjectBadge}</strong></span>
                   ) : (
                     <span>Scoping query to: <strong className="text-emerald-400">Public Regulatory Knowledge Base</strong></span>
                   )}
@@ -590,11 +665,18 @@ export default function AiRagFindingsView({
                       RESULT STATUS:
                     </span>
 
-                    {/* STATUS BADGE - Strictly according to Section 6 Dictionary */}
-                    {queryResult.status === 'GROUNDED' && queryResult.grounded && (
+                    {/* STATUS BADGE - Supports both AI/RAG statuses (GROUNDED) and Gateway mappings (SUCCESS, CONFLICT_DETECTED) */}
+                    {(queryResult.status === 'GROUNDED' || queryResult.status === 'SUCCESS') && queryResult.grounded && (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-emerald-800/80 bg-emerald-950/60 text-emerald-400">
                         <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                        <span>Evidence retrieved (GROUNDED)</span>
+                        <span>Evidence retrieved ({queryResult.status})</span>
+                      </span>
+                    )}
+
+                    {queryResult.status === 'CONFLICT_DETECTED' && queryResult.grounded && (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-amber-800/80 bg-amber-950/60 text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Grounded — Regulatory overlaps detected</span>
                       </span>
                     )}
 
@@ -643,6 +725,8 @@ export default function AiRagFindingsView({
                     {queryResult.status &&
                       ![
                         'GROUNDED',
+                        'SUCCESS',
+                        'CONFLICT_DETECTED',
                         'INSUFFICIENT_EVIDENCE',
                         'OUT_OF_SCOPE',
                         'UNAPPROVED_EVIDENCE',
@@ -676,7 +760,16 @@ export default function AiRagFindingsView({
                 </div>
 
                 {/* Grounding & Low-Confidence / Routing Notice */}
-                {(queryResult.status !== 'GROUNDED' || !queryResult.grounded) && (
+                {(queryResult.metadata?.requires_human_review ||
+                  !queryResult.grounded ||
+                  [
+                    'INSUFFICIENT_EVIDENCE',
+                    'INSUFFICIENT_RETRIEVED_EVIDENCE',
+                    'GAP_DETECTED',
+                    'UNAPPROVED_EVIDENCE',
+                    'CONFLICTING_EVIDENCE',
+                    'OUT_OF_SCOPE',
+                  ].includes(queryResult.status)) && (
                   <div className="p-3.5 rounded-xl border border-amber-800/60 bg-amber-950/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fadeIn">
                     <div className="flex items-center gap-2.5">
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -1003,16 +1096,16 @@ export default function AiRagFindingsView({
                           ) : (
                             queryResult.provenance.map((p, idx) => (
                               <tr key={idx} className="hover:bg-slate-800/30 transition-colors">
-                                <td className="py-3 px-4 font-mono text-amber-400">{p.record_id}</td>
-                                <td className="py-3 px-4 font-mono text-slate-300">{p.chunk_id}</td>
+                                <td className="py-3 px-4 font-mono text-amber-400">{p.record_id || p.recordId || '—'}</td>
+                                <td className="py-3 px-4 font-mono text-slate-300">{p.chunk_id || '—'}</td>
                                 <td className="py-3 px-4 text-white font-semibold">
-                                  {p.regulation} ({p.section_article})
+                                  {p.regulation || p.title || p.sourceId || p.source_id || 'Regulatory Corpus'} ({p.section_article || p.section || '—'})
                                 </td>
-                                <td className="py-3 px-4 text-slate-400">{p.regulator}</td>
-                                <td className="py-3 px-4 font-mono text-amber-400 font-bold">{p.similarity_score}</td>
+                                <td className="py-3 px-4 text-slate-400">{p.regulator || '—'}</td>
+                                <td className="py-3 px-4 font-mono text-amber-400 font-bold">{p.similarity_score ?? '—'}</td>
                                 <td className="py-3 px-4">
                                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950/40 text-amber-300 border border-amber-800/50">
-                                    {p.validation_status || 'VALIDATED'}
+                                    {p.validation_status || p.validationStatus || 'VALIDATED'}
                                   </span>
                                 </td>
                               </tr>
@@ -1031,47 +1124,60 @@ export default function AiRagFindingsView({
                           No regulatory conflicts or overlaps identified for this query.
                         </div>
                       ) : (
-                        queryResult.conflicts.map((conf, idx) => (
-                          <div
-                            key={conf.conflict_id || idx}
-                            className="rounded-xl border border-slate-800 bg-[#121214] p-5 space-y-3"
-                          >
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-xs font-bold text-amber-400">{conf.conflict_id}</span>
-                                <span className="text-slate-500">·</span>
-                                <span className="text-sm font-bold text-white">{conf.topic}</span>
+                        queryResult.conflicts.map((conf, idx) => {
+                          const confId = conf.conflict_id || conf.conflictId || `CONF-${idx + 1}`;
+                          const confType = conf.conflict_type || conf.contradictionType || 'OVERLAP';
+                          const source1 = conf.source_1 || conf.advisorA?.name || 'Source 1';
+                          const source2 = conf.source_2 || conf.advisorB?.name || 'Source 2';
+                          const comparisonText =
+                            conf.requirement_comparison ||
+                            conf.summary ||
+                            conf.message ||
+                            conf.advisorA?.recommendation ||
+                            conf.relationship ||
+                            'Regulatory rule comparison recorded.';
+                          return (
+                            <div
+                              key={confId || idx}
+                              className="rounded-xl border border-slate-800 bg-[#121214] p-5 space-y-3"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-xs font-bold text-amber-400">{confId}</span>
+                                  <span className="text-slate-500">·</span>
+                                  <span className="text-sm font-bold text-white">{conf.topic || 'Regulatory Overlap'}</span>
+                                </div>
+
+                                <div>
+                                  {confType === 'OVERLAP' || confType === 'REGULATORY_OVERLAP' ? (
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-blue-800/80 bg-blue-950/40 text-blue-300">
+                                      <span>Complementary Overlap ({confType})</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-rose-800/80 bg-rose-950/40 text-rose-300">
+                                      <span>{confType || 'Potential Contradiction'}</span>
+                                    </span>
+                                  )}
+                                </div>
                               </div>
 
-                              <div>
-                                {conf.conflict_type === 'OVERLAP' ? (
-                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-blue-800/80 bg-blue-950/40 text-blue-300">
-                                    <span>Complementary Overlap (OVERLAP)</span>
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-rose-800/80 bg-rose-950/40 text-rose-300">
-                                    <span>Potential Contradiction</span>
-                                  </span>
-                                )}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
+                                <div className="p-3 rounded bg-slate-900 border border-slate-800">
+                                  <span className="text-slate-400 font-bold block mb-1">SOURCE 1:</span>
+                                  <span className="text-white font-semibold">{source1}</span>
+                                </div>
+                                <div className="p-3 rounded bg-slate-900 border border-slate-800">
+                                  <span className="text-slate-400 font-bold block mb-1">SOURCE 2:</span>
+                                  <span className="text-white font-semibold">{source2}</span>
+                                </div>
                               </div>
-                            </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-                              <div className="p-3 rounded bg-slate-900 border border-slate-800">
-                                <span className="text-slate-400 font-bold block mb-1">SOURCE 1:</span>
-                                <span className="text-white font-semibold">{conf.source_1}</span>
-                              </div>
-                              <div className="p-3 rounded bg-slate-900 border border-slate-800">
-                                <span className="text-slate-400 font-bold block mb-1">SOURCE 2:</span>
-                                <span className="text-white font-semibold">{conf.source_2}</span>
+                              <div className="text-xs text-slate-300 leading-relaxed pt-1">
+                                {comparisonText}
                               </div>
                             </div>
-
-                            <div className="text-xs text-slate-300 leading-relaxed pt-1">
-                              {conf.requirement_comparison}
-                            </div>
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   )}
@@ -1177,6 +1283,56 @@ export default function AiRagFindingsView({
               )}
             </div>
 
+            {/* Advice Pair & Topic Selector */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5">
+                  FIRST ADVICE RECORD
+                </label>
+                <select
+                  value={compareAdvice1Id}
+                  onChange={(e) => setCompareAdvice1Id(e.target.value)}
+                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
+                >
+                  <option value="">Select first advice submission...</option>
+                  {projectAdviceOptions.map((adv) => {
+                    const id = String(adv.advice_id ?? adv.id);
+                    return (
+                      <option key={id} value={id}>
+                        #{id} · {adv.advisor_name || 'Advisor'} — {adv.title || 'Advice'}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5">
+                  SECOND ADVICE RECORD
+                </label>
+                <select
+                  value={compareAdvice2Id}
+                  onChange={(e) => setCompareAdvice2Id(e.target.value)}
+                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
+                >
+                  <option value="">Select second advice submission...</option>
+                  {projectAdviceOptions.map((adv) => {
+                    const id = String(adv.advice_id ?? adv.id);
+                    return (
+                      <option key={id} value={id}>
+                        #{id} · {adv.advisor_name || 'Advisor'} — {adv.title || 'Advice'}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+
+            {projectAdviceOptions.length < 2 && (
+              <div className="p-3 rounded-xl border border-amber-800/50 bg-amber-950/20 text-xs text-amber-300">
+                At least two submitted advice records on the active project are required for side-by-side comparison.
+              </div>
+            )}
+
             {/* Topic & Compare Trigger */}
             <div className="flex flex-col sm:flex-row items-center gap-3">
               <div className="flex-1 w-full">
@@ -1195,8 +1351,8 @@ export default function AiRagFindingsView({
                 <button
                   type="button"
                   onClick={handleCompareSubmit}
-                  disabled={isComparing}
-                  className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-md cursor-pointer transition-colors"
+                  disabled={isComparing || !compareAdvice1Id || !compareAdvice2Id || compareAdvice1Id === compareAdvice2Id}
+                  className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] disabled:opacity-50 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-md cursor-pointer transition-colors"
                 >
                   {isComparing ? (
                     <>
@@ -1205,7 +1361,7 @@ export default function AiRagFindingsView({
                     </>
                   ) : (
                     <>
-                      <span>Re-Run Comparison</span>
+                      <span>{compareResult ? 'Re-Run Comparison' : 'Run Comparison'}</span>
                       <RefreshCw className="w-4 h-4" />
                     </>
                   )}
@@ -1252,12 +1408,15 @@ export default function AiRagFindingsView({
                         {compareResult.advisor_1?.advisor_name}
                       </h3>
                       <p className="text-xs text-slate-400">
-                        {compareResult.advisor_1?.firm} ({compareResult.advisor_1?.domain})
+                        {compareResult.advisor_1?.firm || compareResult.advisor_1?.organization || 'Independent Advisory'}
+                        {compareResult.advisor_1?.domain ? ` (${compareResult.advisor_1.domain})` : ''}
                       </p>
                     </div>
-                    <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                      {compareResult.advisor_1?.source_ref}
-                    </span>
+                    {(compareResult.advisor_1?.source_ref || compareResult.advisor_1?.source_reference) && (
+                      <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                        {compareResult.advisor_1?.source_ref || compareResult.advisor_1?.source_reference}
+                      </span>
+                    )}
                   </div>
 
                   <div className="p-4 rounded-xl bg-[#121214] border border-slate-800 text-xs sm:text-sm text-slate-200 leading-relaxed font-normal">
@@ -1276,12 +1435,15 @@ export default function AiRagFindingsView({
                         {compareResult.advisor_2?.advisor_name}
                       </h3>
                       <p className="text-xs text-slate-400">
-                        {compareResult.advisor_2?.firm} ({compareResult.advisor_2?.domain})
+                        {compareResult.advisor_2?.firm || compareResult.advisor_2?.organization || 'Independent Advisory'}
+                        {compareResult.advisor_2?.domain ? ` (${compareResult.advisor_2.domain})` : ''}
                       </p>
                     </div>
-                    <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                      {compareResult.advisor_2?.source_ref}
-                    </span>
+                    {(compareResult.advisor_2?.source_ref || compareResult.advisor_2?.source_reference) && (
+                      <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                        {compareResult.advisor_2?.source_ref || compareResult.advisor_2?.source_reference}
+                      </span>
+                    )}
                   </div>
 
                   <div className="p-4 rounded-xl bg-[#121214] border border-slate-800 text-xs sm:text-sm text-slate-200 leading-relaxed font-normal">

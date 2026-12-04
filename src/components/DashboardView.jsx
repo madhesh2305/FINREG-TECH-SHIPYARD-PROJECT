@@ -14,12 +14,14 @@ import {
   getProjectWorkflow,
   getProjectWorkflowStep,
   getProjectAuditEvents,
+  getProjectRequirements,
+  getProjectReadiness,
   updateProjectStatus,
   downloadProjectAttachment,
   openProjectAttachment,
 } from '../services/projectService';
 import { getCurrentUser, logoutUser } from '../services/authService';
-import { getAdvisors, getEligibleAdvisors, selectProjectAdvisor, getProjectMembers } from '../services/advisorService';
+import { getAdvisors, getEligibleAdvisors, selectProjectAdvisor, getProjectMembers, getProjectAdvice } from '../services/advisorService';
 import { getUserNotifications, markNotificationRead, markAllNotificationsRead } from '../services/userService';
 import AdvisorsExpertsView from './AdvisorsExpertsView';
 import RegulatorySupportView from './RegulatorySupportView';
@@ -203,6 +205,9 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
 
   // DEF-31: Project Audit Events State
   const [projectAuditEventsList, setProjectAuditEventsList] = useState([]);
+  const [projectRequirementsList, setProjectRequirementsList] = useState([]);
+  const [projectAdviceList, setProjectAdviceList] = useState([]);
+  const [projectReadinessData, setProjectReadinessData] = useState(null);
 
   // Live Project Members State (DEF-32 / DEF-33)
   const [projectMembers, setProjectMembers] = useState([]);
@@ -240,11 +245,15 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
   useEffect(() => {
     let isMounted = true;
     const targetProj = selectedProject || allProjects[0];
-    const pid = targetProj?.id || targetProj?.project_id;
+    const pid = targetProj?.project_id || targetProj?.id;
     if (!pid) {
       if (isMounted) {
         setProjectWorkflowData(null);
         setProjectAuditEventsList([]);
+        setProjectMembers([]);
+        setProjectRequirementsList([]);
+        setProjectAdviceList([]);
+        setProjectReadinessData(null);
       }
       return;
     }
@@ -271,6 +280,30 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       })
       .catch(() => {
         if (isMounted) setProjectMembers([]);
+      });
+
+    getProjectRequirements(pid)
+      .then((reqs) => {
+        if (isMounted) setProjectRequirementsList(Array.isArray(reqs) ? reqs : []);
+      })
+      .catch(() => {
+        if (isMounted) setProjectRequirementsList([]);
+      });
+
+    getProjectAdvice(pid)
+      .then((advList) => {
+        if (isMounted) setProjectAdviceList(Array.isArray(advList) ? advList : []);
+      })
+      .catch(() => {
+        if (isMounted) setProjectAdviceList([]);
+      });
+
+    getProjectReadiness(pid)
+      .then((rd) => {
+        if (isMounted) setProjectReadinessData(rd || null);
+      })
+      .catch(() => {
+        if (isMounted) setProjectReadinessData(null);
       });
 
     return () => {
@@ -715,27 +748,59 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     },
   ];
 
-  // Activity Feed Data initialized to empty array (ready for live backend audit stream)
-  const activityFeed = [];
+  // Activity Feed populated dynamically from live project audit events
+  const activityFeed = (projectAuditEventsList || []).slice(0, 6).map((evt, idx) => {
+    const actor = evt.actor_name || evt.actor_email || evt.user || 'System';
+    const roleHint = evt.actor_role || evt.role || evt.event_type || 'EV';
+    const actionLabel = (evt.action || evt.event_type || 'updated project')
+      .toLowerCase()
+      .replace(/_/g, ' ');
+    const targetLabel =
+      evt.relatedProject || evt.affectedResource || evt.project_code || selectedProject?.name || '';
+    const timeLabel =
+      evt.dateTime ||
+      evt.timestamp ||
+      (evt.created_at ? new Date(evt.created_at).toLocaleString('en-GB') : 'Recent');
+    return {
+      id: evt.id || evt.audit_event_id || idx,
+      badge: String(roleHint).replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || 'EV',
+      user: actor,
+      action: actionLabel,
+      target: targetLabel,
+      time: timeLabel,
+    };
+  });
 
-  const loadDynamicAdvice = () => {
-    return [];
-  };
-  const dynamicAdviceList = [];
-  const pendingReviewsCount = dynamicAdviceList.filter((a) => a.status === 'Pending Review' || a.status === 'Submitted').length;
-  const acceptedReviewsCount = dynamicAdviceList.filter((a) => a.status === 'Accepted').length;
-  const clarificationReviewsCount = dynamicAdviceList.filter((a) => a.status === 'Needs Clarification').length;
+  const openRequirementsCount = (projectRequirementsList || []).filter((r) => {
+    const st = String(r.status || 'OPEN').toUpperCase();
+    return st !== 'COMPLETED' && st !== 'CLOSED';
+  }).length;
+  const pendingReviewsCount = (projectAdviceList || []).filter((a) => {
+    const st = String(a.advice_status || a.status || '').toUpperCase();
+    return st === 'SUBMITTED' || st === 'PENDING REVIEW';
+  }).length;
+  const acceptedReviewsCount = (projectAdviceList || []).filter((a) => {
+    const st = String(a.advice_status || a.status || '').toUpperCase();
+    return st === 'REVIEWED' || st === 'ACCEPTED';
+  }).length;
+  const clarificationReviewsCount = (projectAdviceList || []).filter((a) => {
+    const st = String(a.advice_status || a.status || '').toUpperCase();
+    return st === 'DRAFT' || st === 'NEEDS CLARIFICATION';
+  }).length;
+  const readinessScore = Math.round(
+    Number(projectReadinessData?.readiness_percentage ?? projectReadinessData?.readiness_score ?? 0)
+  );
 
-  // Metric Cards Config computed dynamically from live user projects (matches Active and In Progress)
+  // Metric Cards Config computed dynamically from live user projects & active project telemetry
   const activeCount = allProjects.filter((p) => {
     const s = String(p.status || p.rawStatus || '').toUpperCase();
     return s === 'ACTIVE' || s === 'IN PROGRESS';
   }).length;
   const metricsData = [
     { id: 'active', label: 'Active projects', val: String(activeCount).padStart(2, '0'), sub: `${allProjects.length} total projects` },
-    { id: 'requirements', label: 'Open requirements', val: '00', sub: 'From project rulebooks' },
-    { id: 'reviews', label: 'Advisor reviews', val: '00', sub: 'Pending expert sign-off' },
-    { id: 'readiness', label: 'Audit readiness', val: '00%', sub: 'Across active projects' },
+    { id: 'requirements', label: 'Open requirements', val: String(openRequirementsCount).padStart(2, '0'), sub: 'From project rulebooks' },
+    { id: 'reviews', label: 'Advisor reviews', val: String(pendingReviewsCount).padStart(2, '0'), sub: 'Pending expert sign-off' },
+    { id: 'readiness', label: 'Audit readiness', val: `${String(readinessScore).padStart(2, '0')}%`, sub: 'Active project readiness' },
   ];
 
   // Default active project fallback if null
@@ -2670,12 +2735,16 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                                 {evt.action || evt.event_type || evt.text || 'Audit Record'}
                               </span>
                               <span className="text-xs text-slate-400 block mt-0.5">
-                                {evt.description || evt.details || `Logged by ${evt.actor_email || evt.actor || 'System'}`}
+                                {evt.event_description ||
+                                  evt.relevantDetails ||
+                                  evt.description ||
+                                  evt.details ||
+                                  `Logged by ${evt.actor_email || evt.actor || 'System'}`}
                               </span>
                             </div>
                           </div>
                           <span className="text-xs font-mono text-slate-500 shrink-0">
-                            {evt.actor_email || evt.actor || 'System'}
+                            {evt.actor_name || evt.actor_email || evt.user || evt.actor || 'System'}
                           </span>
                         </div>
                       ))

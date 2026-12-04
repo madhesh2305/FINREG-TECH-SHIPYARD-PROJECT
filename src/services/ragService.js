@@ -50,22 +50,28 @@ export async function submitRegulatoryQuery({ project_id, query, scope = null })
  */
 export async function compareAdvisorPositions({
   project_id = null,
-  advisor_1_id = 'ADV-001',
-  advisor_2_id = 'ADV-002',
-  topic = 'UK Bribery Act & Adequate Procedures',
-  advisor_1_name = 'Eleanor Vance (Vance Legal LLP)',
-  advice_1_text = 'UK Bribery Act 2010 Section 1 offences and Section 7 failure of commercial organisations to prevent bribery.',
-  advisor_2_name = 'Marcus Reid (FCC Consulting Europe)',
-  advice_2_text = 'Ministry of Justice Guidance Six Principles prevention procedures and proportionate risk thresholds.',
+  advisor_1_id = '',
+  advisor_2_id = '',
+  topic = 'Regulatory Compliance Position Comparison',
+  advisor_1_name = '',
+  advice_1_text = '',
+  advisor_2_name = '',
+  advice_2_text = '',
 } = {}) {
   const pid = project_id && project_id !== 'null' && project_id !== 'undefined' ? project_id : null;
+  if (!advisor_1_id || !advisor_2_id) {
+    throw new Error('Select two distinct advisor advice records to compare.');
+  }
+  if (String(advisor_1_id) === String(advisor_2_id)) {
+    throw new Error('Select two different advisor advice records to compare.');
+  }
   const cleanTopic = (topic || '').trim() || 'Regulatory Compliance Position Comparison';
 
-  // Item A-1 Gateway payload: resolves bare advisor IDs against PostgreSQL
+  // Item A-1 Gateway payload: resolves advisor advice IDs against PostgreSQL
   const gatewayPayload = {
     project_id: pid,
-    advisor_1_id: advisor_1_id || 'ADV-001',
-    advisor_2_id: advisor_2_id || 'ADV-002',
+    advisor_1_id: String(advisor_1_id),
+    advisor_2_id: String(advisor_2_id),
     topic: cleanTopic,
   };
 
@@ -78,12 +84,12 @@ export async function compareAdvisorPositions({
     similarity_score: res?.similarity_score,
     advisor_1: res?.advisor_1 || {
       advice_id: advisor_1_id,
-      advisor_name: advisor_1_name,
+      advisor_name: advisor_1_name || 'Advisor 1',
       advice_text: res?.advice_1_text || advice_1_text,
     },
     advisor_2: res?.advisor_2 || {
       advice_id: advisor_2_id,
-      advisor_name: advisor_2_name,
+      advisor_name: advisor_2_name || 'Advisor 2',
       advice_text: res?.advice_2_text || advice_2_text,
     },
     rationale: res?.rationale || '',

@@ -2,8 +2,8 @@ import React from 'react';
 import { logoutUser } from '../services/authService';
 
 export default function SettingsView({ isDarkMode, onSignOut, currentUser }) {
-  const handleLogout = () => {
-    logoutUser();
+  const handleLogout = async () => {
+    await logoutUser();
     if (onSignOut) {
       onSignOut();
     }

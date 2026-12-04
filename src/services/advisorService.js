@@ -548,37 +548,44 @@ export async function submitProjectAdvice(projectId, advicePayload) {
   return backendRes || createdRecord;
 }
 
+function isAdvisorConnectionFailure(err) {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('connection refused') ||
+    msg.includes('network request failed') ||
+    err.name === 'TypeError'
+  );
+}
+
 /**
- * Fetches authoritative advice submissions for a project
- * Merges PostgreSQL records with client-side project vault
+ * Fetches authoritative advice submissions strictly from live backend GET /projects/{projectId}/advice.
+ * Falls back to local cache only when backend is unreachable (offline mode).
  */
 export async function getProjectAdvice(projectId, statusFilter = null) {
-  let remoteList = [];
+  if (!projectId) return [];
+  const endpoint = statusFilter
+    ? `/projects/${projectId}/advice?status=${encodeURIComponent(statusFilter)}`
+    : `/projects/${projectId}/advice`;
+
   try {
-    const endpoint = statusFilter
-      ? `/projects/${projectId}/advice?status=${encodeURIComponent(statusFilter)}`
-      : `/projects/${projectId}/advice`;
     const data = await apiCall(endpoint, 'GET');
-    if (Array.isArray(data)) remoteList = data;
+    return Array.isArray(data) ? data : [];
   } catch (err) {
-    console.info(`[advisorService] GET /projects/${projectId}/advice fallback to local vault:`, err.message);
-  }
-
-  // Merge with local persistent vault
-  try {
-    const key = `finreg_project_advice_${projectId}`;
-    const raw = localStorage.getItem(key);
-    const localList = raw ? JSON.parse(raw) : [];
-    const seen = new Set(remoteList.map((r) => String(r.advice_id || r.id)));
-    for (const item of localList) {
-      if (!seen.has(String(item.advice_id || item.id))) {
-        seen.add(String(item.advice_id || item.id));
-        remoteList.push(item);
-      }
+    if (!isAdvisorConnectionFailure(err)) {
+      throw err;
     }
-  } catch (_) {}
-
-  return remoteList;
+    try {
+      const key = `finreg_project_advice_${projectId}`;
+      const raw = localStorage.getItem(key);
+      const localList = raw ? JSON.parse(raw) : [];
+      return Array.isArray(localList) ? localList : [];
+    } catch (_) {
+      return [];
+    }
+  }
 }
 
 /**
