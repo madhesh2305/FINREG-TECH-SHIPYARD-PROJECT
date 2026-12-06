@@ -14,7 +14,7 @@ class AuditEventResponse(BaseModel):
     project_code: Optional[str] = None
     event_type: str
     entity_type: str
-    entity_id: int
+    entity_id: Optional[int] = None
     old_values: Dict[str, Any]
     new_values: Dict[str, Any]
     event_description: str
@@ -84,6 +84,15 @@ class AuditEventResponse(BaseModel):
                 return f"{pcode}: {pname}"
             if pcode:
                 return pcode
+        if self.entity_type == "PROJECT_TOOL":
+            tname = nv.get("tool_name") or ov.get("tool_name")
+            tid = nv.get("tool_id") or ov.get("tool_id")
+            pcode = self.project_code or nv.get("project_code") or ov.get("project_code")
+            label = tname or tid
+            if pcode and label:
+                return f"{pcode}: {label}"
+            if label:
+                return label
         if self.project_code:
             return f"{self.project_code} ({self.entity_type})"
         return f"{self.entity_type} #{self.entity_id}"
@@ -124,6 +133,8 @@ class AuditEventResponse(BaseModel):
             return "Advisor Engagement"
         if "USER" in et or "ROLE" in et:
             return "Identity & Access"
+        if ent == "PROJECT_TOOL" or "PROJECT_TOOL_" in et:
+            return "Project Tooling"
         if "PROJECT" in et or ent == "PROJECT" or self.project_id:
             return "Project Lifecycle" if "PROJECT_" in et else "Project Management"
         return "System Audit"
