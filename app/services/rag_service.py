@@ -10,10 +10,17 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from urllib.parse import urlencode
 import httpx
 
 from app.core.config import settings
-from app.core.exceptions import ConflictError, ServiceUnavailableError, ValidationError
+from app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from app.security.rag_gateway_guard import (
     CORPUS_PUBLIC_AND_PROJECT_TENANT,
     CORPUS_PUBLIC_CANONICAL_ONLY,
@@ -44,6 +51,207 @@ class RAGServiceClient:
     ):
         self.base_url = (base_url or settings.RAG_SERVICE_URL).rstrip("/")
         self.timeout = timeout or settings.RAG_SERVICE_TIMEOUT_SECONDS
+
+    def _signed_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query_string: str = "",
+        payload: Optional[Dict[str, Any]] = None,
+        verified_user_id: Union[int, str],
+        verified_project_id: Optional[Union[int, str]],
+        corpus_scope: str,
+        authz_epoch: int = 0,
+        authz_mode: str = "SCOPED_EMPTY",
+        authz_count: int = 0,
+        authz_grant_id: str = "",
+        authz_grant_sha256: Optional[str] = None,
+    ) -> Any:
+        method_upper = method.strip().upper()
+        if payload is not None and method_upper != "GET":
+            body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(body_bytes) > settings.RAG_MAX_REQUEST_BODY_BYTES:
+                raise ValidationError(
+                    f"Request payload ({len(body_bytes)} bytes) exceeds maximum limit {settings.RAG_MAX_REQUEST_BODY_BYTES} bytes."
+                )
+        else:
+            body_bytes = b""
+
+        grant_sha = authz_grant_sha256 or compute_grant_sha256(())
+        headers = sign_internal_request(
+            method=method_upper,
+            path=path,
+            query_string=query_string,
+            body_bytes=body_bytes,
+            verified_user_id=verified_user_id,
+            verified_project_id=verified_project_id,
+            corpus_scope=corpus_scope,
+            project_authz_epoch=authz_epoch,
+            authz_mode=authz_mode,
+            authz_count=authz_count,
+            authz_grant_id=authz_grant_id,
+            authz_grant_sha256=grant_sha,
+        )
+        if body_bytes:
+            headers["Content-Type"] = "application/json"
+
+        url = f"{self.base_url}{path}?{query_string}" if query_string else f"{self.base_url}{path}"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.request(
+                    method=method_upper,
+                    url=url,
+                    content=body_bytes if body_bytes else None,
+                    headers=headers,
+                )
+        except httpx.ConnectError as exc:
+            logger.error("AI/RAG service connection error on %s %s: %s", method_upper, path, exc)
+            raise ServiceUnavailableError("Unable to reach AI/RAG service.")
+        except httpx.TimeoutException as exc:
+            logger.error("AI/RAG service timeout on %s %s: %s", method_upper, path, exc)
+            raise ServiceUnavailableError("AI/RAG service request timed out.")
+
+        if resp.status_code == 200:
+            return resp.json()
+
+        detail = resp.text
+        try:
+            detail = resp.json().get("detail", resp.text)
+        except Exception:
+            pass
+
+        if resp.status_code == 403:
+            raise ForbiddenError(detail)
+        if resp.status_code == 404:
+            raise NotFoundError(detail)
+        if resp.status_code == 409:
+            raise ConflictError(detail)
+        if resp.status_code == 422:
+            raise ValidationError(detail)
+        raise ServiceUnavailableError(
+            f"AI/RAG request {method_upper} {path} failed (HTTP {resp.status_code}): {detail}"
+        )
+
+    def get_human_reviews(
+        self,
+        *,
+        verified_user_id: Union[int, str],
+        project_id: Optional[Union[int, str]] = None,
+        public_only: bool = False,
+        status_filter: Optional[str] = None,
+        include_closed: bool = True,
+        authz_ctx: Optional[GatewayAuthzContext] = None,
+    ) -> List[Dict[str, Any]]:
+        params: List[Tuple[str, str]] = []
+        if authz_ctx is not None and not public_only:
+            eff_pid = str(authz_ctx.verified_project_id) if authz_ctx.verified_project_id is not None else None
+            params.append(("project_id", eff_pid or ""))
+            scope = authz_ctx.corpus_scope
+            epoch = authz_ctx.project_authz_epoch
+            mode = authz_ctx.authz_mode
+            count = authz_ctx.authz_count
+            grant_id = authz_ctx.authz_grant_id
+            grant_sha = authz_ctx.authz_grant_sha256
+        elif public_only or project_id is None:
+            params.append(("public_only", "true"))
+            eff_pid = None
+            scope = CORPUS_PUBLIC_CANONICAL_ONLY
+            epoch = 0
+            mode = "SCOPED_EMPTY"
+            count = 0
+            grant_id = ""
+            grant_sha = None
+        else:
+            eff_pid = str(project_id)
+            params.append(("project_id", eff_pid))
+            scope = CORPUS_PUBLIC_AND_PROJECT_TENANT
+            epoch = 0
+            mode = "SCOPED_EMPTY"
+            count = 0
+            grant_id = ""
+            grant_sha = None
+
+        if status_filter and status_filter.strip():
+            params.append(("status", status_filter.strip().upper()))
+        params.append(("include_closed", "true" if include_closed else "false"))
+
+        query_string = urlencode(params)
+        data = self._signed_request(
+            "GET",
+            "/api/v1/human-reviews",
+            query_string=query_string,
+            verified_user_id=verified_user_id,
+            verified_project_id=eff_pid,
+            corpus_scope=scope,
+            authz_epoch=epoch,
+            authz_mode=mode,
+            authz_count=count,
+            authz_grant_id=grant_id,
+            authz_grant_sha256=grant_sha,
+        )
+        return data if isinstance(data, list) else []
+
+    def update_human_review(
+        self,
+        review_id: str,
+        *,
+        status_value: str,
+        reviewer_notes: Optional[str] = None,
+        reviewed_by: Optional[str] = None,
+        verified_user_id: Union[int, str],
+        project_id: Optional[Union[int, str]] = None,
+        authz_ctx: Optional[GatewayAuthzContext] = None,
+    ) -> Dict[str, Any]:
+        import re as _re
+        clean_id = (review_id or "").strip()
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", clean_id):
+            raise ValidationError("Invalid human review identifier.")
+
+        payload: Dict[str, Any] = {"status": status_value.strip().upper()}
+        if reviewer_notes is not None:
+            payload["reviewer_notes"] = reviewer_notes
+        if reviewed_by is not None:
+            payload["reviewed_by"] = reviewed_by
+
+        if authz_ctx is not None:
+            eff_pid = authz_ctx.verified_project_id
+            scope = authz_ctx.corpus_scope
+            epoch = authz_ctx.project_authz_epoch
+            mode = authz_ctx.authz_mode
+            count = authz_ctx.authz_count
+            grant_id = authz_ctx.authz_grant_id
+            grant_sha = authz_ctx.authz_grant_sha256
+        elif project_id is not None:
+            eff_pid = str(project_id)
+            scope = CORPUS_PUBLIC_AND_PROJECT_TENANT
+            epoch = 0
+            mode = "SCOPED_EMPTY"
+            count = 0
+            grant_id = ""
+            grant_sha = None
+        else:
+            eff_pid = None
+            scope = CORPUS_PUBLIC_CANONICAL_ONLY
+            epoch = 0
+            mode = "SCOPED_EMPTY"
+            count = 0
+            grant_id = ""
+            grant_sha = None
+
+        return self._signed_request(
+            "PATCH",
+            f"/api/v1/human-reviews/{clean_id}",
+            payload=payload,
+            verified_user_id=verified_user_id,
+            verified_project_id=eff_pid,
+            corpus_scope=scope,
+            authz_epoch=epoch,
+            authz_mode=mode,
+            authz_count=count,
+            authz_grant_id=grant_id,
+            authz_grant_sha256=grant_sha,
+        )
 
     def _build_signed_post_bytes(
         self,
@@ -731,6 +939,33 @@ def evaluate_def27_governance(
     }
 
 
+def corpus_metadata_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive consistent tenant_id and corpus_source tags without mutating original flags."""
+    pid = item.get("project_id")
+    tid = item.get("tenant_id")
+    if tid is None and pid is not None:
+        tid = str(pid)
+    source = item.get("corpus_source") or (
+        "TENANT_PRIVATE" if pid is not None else "PUBLIC_SHARED"
+    )
+    return {"tenant_id": tid, "corpus_source": source}
+
+
+def enrich_corpus_metadata_items(items: Any) -> List[Any]:
+    """Preserve every existing item field while ensuring tenant_id and corpus_source are present."""
+    if not isinstance(items, list):
+        return []
+    enriched: List[Any] = []
+    for item in items:
+        if isinstance(item, dict):
+            updated = dict(item)
+            updated.update(corpus_metadata_fields(item))
+            enriched.append(updated)
+        else:
+            enriched.append(item)
+    return enriched
+
+
 def format_rag_response_for_frontend(
     rag_result: Dict[str, Any],
     query_text: str,
@@ -773,6 +1008,7 @@ def format_rag_response_for_frontend(
             "applicability_rationale": c.get("applicability_rationale") or c.get("applicabilityRationale") or "",
             "formatted_citation": c.get("formatted_citation", ""),
             "project_id": c.get("project_id"),
+            **corpus_metadata_fields(c),
             "document_id": c.get("document_id"),
             "visibility": c.get("visibility"),
             "approval_state": item_state,
@@ -810,6 +1046,7 @@ def format_rag_response_for_frontend(
             "versionDate": vdate,
             "version_date": vdate,
             "project_id": p.get("project_id"),
+            **corpus_metadata_fields(p),
             "document_id": p.get("document_id"),
             "visibility": p.get("visibility"),
             "approval_state": item_state,
@@ -951,6 +1188,7 @@ def format_rag_response_for_frontend(
             "title": ev.get("title", ""),
             "similarity_score": ev.get("similarity_score"),
             "project_id": ev.get("project_id"),
+            **corpus_metadata_fields(ev),
             "document_id": ev.get("document_id"),
             "record_id": ev.get("record_id"),
             "source_id": ev.get("source_id"),

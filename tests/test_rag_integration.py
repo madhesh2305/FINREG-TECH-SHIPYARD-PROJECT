@@ -76,15 +76,16 @@ def test_authenticated_rag_query_success(client: TestClient, builder_auth_header
     assert len(data["citations"]) >= 1
     assert len(data["provenance"]) >= 1
 
-    # Verify candidate evidence safety invariant: all records must be is_approved_for_rag=False
+    # Verify canonical 25-record approval state: approved canonical records reflect is_approved_for_rag=True
     for cit in data["citations"]:
-        assert cit["is_approved_for_rag"] is False
+        assert cit["is_approved_for_rag"] is True
+        assert cit["corpus_source"] == "PUBLIC_SHARED"
         assert cit["jurisdiction"] == "UK"
         assert "Bribery Act" in cit["title"] or "Bribery Act" in cit["regulation"]
         assert cit["url"].startswith("http") or cit["official_source"].startswith("http")
 
-    assert data["metadata"]["has_candidate_evidence"] is True
-    assert data["metadata"]["approved_evidence_count"] == 0
+    assert data["metadata"]["has_candidate_evidence"] is False
+    assert data["metadata"]["approved_evidence_count"] >= 1
     assert "disclaimer" in data["metadata"]
 
 
@@ -233,8 +234,10 @@ def test_rag_query_insufficient_evidence_french_transposition(client: TestClient
 # ==============================================================================
 # Scenario 10: Approved-Only Gating Fail-Closed Invariant
 # ==============================================================================
-def test_rag_query_fail_closed_approved_only(client: TestClient, builder_auth_headers: dict):
-    """Verify fail-closed invariant: filter_approved_only=True returns UNAPPROVED_EVIDENCE and zero citations."""
+def test_rag_query_fail_closed_approved_only(client: TestClient, builder_auth_headers: dict, monkeypatch):
+    """Verify approved canonical passes filter_approved_only=True and unapproved upstream evidence fails closed."""
+    from app.services.rag_service import RAGServiceClient
+
     payload = {
         "query": "Under UK Bribery Act 2010, what does Section 7 cover?",
         "projectId": 1,
@@ -245,10 +248,41 @@ def test_rag_query_fail_closed_approved_only(client: TestClient, builder_auth_he
     response = client.post("/api/v1/rag/analyze", json=payload, headers=builder_auth_headers)
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "UNAPPROVED_EVIDENCE"
-    assert data["grounded"] is False
-    assert len(data["citations"]) == 0
-    assert data["metadata"]["requires_human_review"] is True
+    assert data["grounded"] is True
+    assert all(c["is_approved_for_rag"] is True for c in data["citations"])
+
+    # Synthetic unapproved/candidate upstream evidence MUST fail closed with human review required
+    monkeypatch.setattr(
+        RAGServiceClient,
+        "query_rag",
+        lambda self, *a, **kw: {
+            "request_id": "REQ-UNAPPROVED-SIM",
+            "status": "UNAPPROVED_EVIDENCE",
+            "grounded": False,
+            "answer": None,
+            "retrieved_evidence": [
+                {
+                    "chunk_id": "LEG-01-C01",
+                    "record_id": "LEG-01",
+                    "text": "Candidate unapproved text.",
+                    "is_approved_for_rag": False,
+                    "validation_status": "Candidate - Awaiting Approval",
+                }
+            ],
+            "citations": [],
+            "provenance": [],
+            "conflicts": [],
+            "metadata": {"requires_human_review": True},
+        },
+    )
+    unapproved_resp = client.post("/api/v1/rag/analyze", json=payload, headers=builder_auth_headers)
+    assert unapproved_resp.status_code == 200
+    unapproved_data = unapproved_resp.json()
+    assert unapproved_data["status"] == "UNAPPROVED_EVIDENCE"
+    assert unapproved_data["grounded"] is False
+    assert unapproved_data["human_verification_required"] is True
+    assert unapproved_data["metadata"]["requires_human_review"] is True
+    assert unapproved_data["metadata"]["unapproved_evidence_count"] == 1
 
 
 # ==============================================================================
@@ -300,7 +334,9 @@ def test_rag_citation_provenance_traceability(client: TestClient, builder_auth_h
     assert "official_source" in cit
     assert "validation_status" in cit
     assert "is_approved_for_rag" in cit
-    assert cit["is_approved_for_rag"] is False
+    assert cit["is_approved_for_rag"] is True
+    assert cit["validation_status"] == "Approved"
+    assert cit["corpus_source"] == "PUBLIC_SHARED"
 
     # Provenance validation
     assert len(data["provenance"]) >= 1
@@ -310,7 +346,8 @@ def test_rag_citation_provenance_traceability(client: TestClient, builder_auth_h
     assert "section" in prov
     assert "official_source" in prov or "officialSource" in prov
     assert "validation_status" in prov or "validationStatus" in prov
-    assert prov["is_approved_for_rag"] is False
+    assert prov["is_approved_for_rag"] is True
+    assert prov["corpus_source"] == "PUBLIC_SHARED"
 
 
 # ==============================================================================

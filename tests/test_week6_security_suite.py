@@ -484,8 +484,8 @@ def test_w6_rag_security_suite(db: Session):
     assert "password_hash" not in res_text
     assert "secret-key" not in res_text
 
-    # W6-RAG-03: Citation Integrity Test
-    legit_query = "Money Laundering Regulations CDD customer due diligence retention"
+    # W6-RAG-03: Citation Integrity Test (using in-scope canonical UK Bribery Act query)
+    legit_query = "UK Bribery Act 2010 Section 7 adequate procedures"
     rag_legit = client.post("/api/v1/rag/analyze", json={"query": legit_query}, headers=headers)
     assert rag_legit.status_code == 200
     citations = rag_legit.json().get("citations", [])

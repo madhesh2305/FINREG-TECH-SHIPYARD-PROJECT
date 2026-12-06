@@ -1,4 +1,8 @@
 from fastapi.testclient import TestClient
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.models.project import Project
 
 def _ensure_advisor_is_project_member(client: TestClient, builder_auth_headers: dict):
     # Ensure Eleanor Vance (user_id 2) is a project member of project 1
@@ -65,7 +69,9 @@ def test_outsider_cannot_access_advice(client: TestClient, outsider_auth_headers
     response = client.get("/api/v1/projects/1/advice", headers=outsider_auth_headers)
     assert response.status_code == 403
 
-def test_advice_bola_protection(client: TestClient, builder_auth_headers: dict):
-    # Project 999 does not exist / user is not a member
-    response = client.get("/api/v1/projects/999/advice", headers=builder_auth_headers)
+def test_advice_bola_protection(client: TestClient, db: Session, builder_auth_headers: dict):
+    # Dynamically resolve a guaranteed non-existent project ID rather than hardcoding 999
+    max_pid = db.query(func.max(Project.project_id)).scalar() or 0
+    missing_pid = int(max_pid) + 99999
+    response = client.get(f"/api/v1/projects/{missing_pid}/advice", headers=builder_auth_headers)
     assert response.status_code == 404

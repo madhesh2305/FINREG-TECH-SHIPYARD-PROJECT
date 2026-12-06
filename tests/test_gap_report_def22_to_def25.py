@@ -290,9 +290,22 @@ def test_def25_newly_created_advisor_discovery_and_selection(client: TestClient,
     assert found_advisor["organization_name"] == "Compliance Lab UK"
     assert found_advisor["advisor_profile_id"] is not None
 
-    # 4. Builder invites this newly created Advisor to Project 1
+    # 4. Create an isolated project so invitation checks do not collide with Project 1 state
+    proj_resp = client.post(
+        "/api/v1/projects",
+        json={
+            "project_name": f"DEF25 Discovery Project {uid}",
+            "project_code": f"PRJ-DEF25-{uid.upper()}",
+            "description": "Isolated project for newly created advisor discovery test.",
+        },
+        headers=builder_auth_headers,
+    )
+    assert proj_resp.status_code == 201, proj_resp.text
+    isolated_pid = proj_resp.json()["project_id"]
+
+    # 5. Builder invites this newly created Advisor to the isolated project
     invite_resp = client.post(
-        "/api/v1/projects/1/advisor-invitations",
+        f"/api/v1/projects/{isolated_pid}/advisor-invitations",
         json={
             "advisor_email": advisor_email,
             "access_level": "REGULATORY",
@@ -305,11 +318,11 @@ def test_def25_newly_created_advisor_discovery_and_selection(client: TestClient,
     assert invite_data["advisor_email"] == advisor_email
     assert invite_data["invitation_status"] == "PENDING"
     assert invite_data["access_level"] == "REGULATORY"
-    assert invite_data["project_id"] == 1
+    assert invite_data["project_id"] == isolated_pid
 
-    # 5. Verify invitation is recorded in DB
+    # 6. Verify invitation is recorded in DB
     inv_in_db = db.query(AdvisorInvitation).filter(
-        AdvisorInvitation.project_id == 1,
+        AdvisorInvitation.project_id == isolated_pid,
         AdvisorInvitation.advisor_email == advisor_email
     ).first()
     assert inv_in_db is not None

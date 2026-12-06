@@ -175,6 +175,37 @@ def _parse_numeric_advice_id(raw_id: Union[int, str]) -> Optional[int]:
     return None
 
 
+def _is_project_deleting(db: Session, project_id: int) -> bool:
+    """Return True if the latest project-level lifecycle event marks the project as deleting/deleted."""
+    ev = (
+        db.query(AuditEvent)
+        .filter(
+            AuditEvent.entity_type == "PROJECT",
+            AuditEvent.entity_id == project_id,
+            AuditEvent.event_type.in_(("PROJECT_CREATED", "RAG_PROJECT_DELETING", "PROJECT_DELETED")),
+        )
+        .order_by(AuditEvent.audit_event_id.desc())
+        .first()
+    )
+    return bool(ev is not None and ev.event_type in ("RAG_PROJECT_DELETING", "PROJECT_DELETED"))
+
+
+def _make_public_canonical_context(actor_user_id: int) -> GatewayAuthzContext:
+    """Construct an empty-project PUBLIC_CANONICAL_ONLY authorization context."""
+    return GatewayAuthzContext(
+        actor_user_id=actor_user_id,
+        project=None,
+        verified_project_id=None,
+        corpus_scope=CORPUS_PUBLIC_CANONICAL_ONLY,
+        authorized_doc_ids=(),
+        authorized_doc_set=frozenset(),
+        authz_epoch=0,
+        grant_id="",
+        grant_sha256=compute_grant_sha256(()),
+        grant_mode="NONE",
+    )
+
+
 def compute_project_authz_state(
     db: Session,
     project_id: int,
@@ -260,12 +291,16 @@ def authorize_rag_execution(
     raw_project_id: Optional[Union[int, str]],
     *,
     tenant_only: bool = False,
+    public_only: bool = False,
     requirement_ids: Optional[List[str]] = None,
     advisor_advice_ids: Optional[List[Union[int, str]]] = None,
 ) -> GatewayAuthzContext:
     """Validate JWT user, project existence/status, active membership, BOLA IDs, and allowlist grant."""
     if not current_user or not getattr(current_user, "is_active", False):
         raise AuthenticationError("Authentication required to access regulatory AI intelligence.")
+
+    if public_only and tenant_only:
+        raise ValidationError("Conflicting corpus scope parameters: public_only cannot be combined with tenant_only.")
 
     if raw_project_id is None or (isinstance(raw_project_id, str) and not raw_project_id.strip()):
         if requirement_ids or advisor_advice_ids:
@@ -274,19 +309,7 @@ def authorize_rag_execution(
             )
         if tenant_only:
             raise ValidationError("A valid project_id is required for tenant-scoped queries.")
-        empty_sha = compute_grant_sha256(())
-        return GatewayAuthzContext(
-            actor_user_id=int(current_user.user_id),
-            project=None,
-            verified_project_id=None,
-            corpus_scope=CORPUS_PUBLIC_CANONICAL_ONLY,
-            authorized_doc_ids=(),
-            authorized_doc_set=frozenset(),
-            authz_epoch=0,
-            grant_id="",
-            grant_sha256=empty_sha,
-            grant_mode="NONE",
-        )
+        return _make_public_canonical_context(int(current_user.user_id))
 
     project = _resolve_project_strict(db, raw_project_id)
     if not project:
@@ -331,6 +354,12 @@ def authorize_rag_execution(
             if not adv:
                 raise NotFoundError(f"Advice '{raw_adv}' not found in project '{raw_project_id}'")
 
+    if public_only:
+        if _is_project_deleting(db, int(project.project_id)):
+            raise ConflictError(f"Project '{project.project_code}' is currently being deleted.")
+        # Even when a caller supplies a valid project_id, public_only MUST strip all tenant project scope.
+        return _make_public_canonical_context(int(current_user.user_id))
+
     sorted_docs, authz_epoch, is_deleting = compute_project_authz_state(
         db=db,
         project_id=int(project.project_id),
@@ -372,6 +401,19 @@ def verify_post_retrieval_authorization(
 ) -> Tuple[bool, Optional[str]]:
     """Barrier 3: Re-verify in PG after :8001 responds to block t0->t1->t2 deletion races."""
     if pre_ctx.project is None and not pre_ctx.verified_project_id:
+        if pre_ctx.corpus_scope == CORPUS_PUBLIC_CANONICAL_ONLY:
+            for list_key in ("retrieved_evidence", "citations", "provenance"):
+                items = rag_payload.get(list_key) or []
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    has_pid = item.get("project_id") is not None and str(item.get("project_id")).strip() != ""
+                    has_doc = item.get("document_id") is not None and str(item.get("document_id")).strip() != ""
+                    is_priv = str(item.get("corpus_source") or "").strip().upper() == "TENANT_PRIVATE"
+                    if has_pid or has_doc or is_priv:
+                        return False, "CROSS_TENANT_EVIDENCE_DETECTED"
         return True, None
 
     pid = int(pre_ctx.verified_project_id) if pre_ctx.verified_project_id else int(pre_ctx.project.project_id)
