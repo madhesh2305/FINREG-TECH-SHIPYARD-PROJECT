@@ -1,9 +1,9 @@
-from typing import List
-from fastapi import APIRouter, Depends, status
+from typing import List, Optional, Union
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.identity import User
-from app.models.project import ProjectMember
+from app.models.project import Project, ProjectMember
 from app.models.advisor import AdvisorProfile, AdvisorInvitation
 from app.schemas.advisor import (
     AdvisorProfileResponse,
@@ -25,12 +25,14 @@ from app.services.advisor_service import (
     revoke_advisor_invitation,
     cancel_advisor_invitation,
     accept_advisor_invitation,
-    get_project_advisor_slot_summary
+    get_project_advisor_slot_summary,
+    evaluate_advisor_project_eligibility,
 )
 
 router = APIRouter(tags=["Advisors & Invitations"])
 
-def _to_advisor_response(a: AdvisorProfile) -> AdvisorProfileResponse:
+def _to_advisor_response(a: AdvisorProfile, project_jurisdiction: Optional[str] = None) -> AdvisorProfileResponse:
+    adv_jur, matches_jur, eligibility_note = evaluate_advisor_project_eligibility(a, project_jurisdiction)
     return AdvisorProfileResponse(
         advisor_profile_id=a.advisor_profile_id,
         user_id=a.user_id,
@@ -40,8 +42,32 @@ def _to_advisor_response(a: AdvisorProfile) -> AdvisorProfileResponse:
         professional_title=a.professional_title or "Regulatory & Compliance Advisor",
         specialization=a.specialization or "Financial Crime Compliance & Regulatory Strategy",
         bio=a.bio or "",
+        jurisdiction=adv_jur,
+        matches_project_jurisdiction=matches_jur,
+        eligibility_note=eligibility_note,
         created_at=a.created_at,
         updated_at=a.updated_at
+    )
+
+
+def _to_invitation_response(inv: AdvisorInvitation, db: Session) -> AdvisorInvitationResponse:
+    proj = inv.project or db.query(Project).filter(Project.project_id == inv.project_id).first()
+    return AdvisorInvitationResponse(
+        invitation_id=inv.invitation_id,
+        project_id=inv.project_id,
+        project_code=proj.project_code if proj else f"PRJ-{inv.project_id}",
+        project_name=proj.project_name if proj else f"Project {inv.project_id}",
+        project_jurisdiction=proj.profile.jurisdiction if (proj and proj.profile) else None,
+        builder_organization="FinRegTech ShipYard",
+        invited_by=inv.invited_by,
+        advisor_email=inv.advisor_email,
+        access_level=inv.access_level,
+        invitation_status=inv.invitation_status,
+        invitation_token=inv.invitation_token,
+        expires_at=inv.expires_at,
+        accepted_at=inv.accepted_at,
+        revoked_at=inv.revoked_at,
+        created_at=inv.created_at,
     )
 
 # -------------------------------------------------------------
@@ -92,12 +118,13 @@ def accept_my_inbox_invitation(
     invitation = db.query(AdvisorInvitation).filter(AdvisorInvitation.invitation_id == invitationId).first()
     if not invitation:
         raise NotFoundError(f"Invitation with ID {invitationId} not found")
-    return accept_advisor_invitation(
+    inv = accept_advisor_invitation(
         db=db,
         project_id=invitation.project_id,
         invitation_id=invitationId,
         actor=current_user,
     )
+    return _to_invitation_response(inv, db)
 
 @router.get(
     "/advisors/{advisorId}",
@@ -132,7 +159,7 @@ def get_project_invitations(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return list_advisor_invitations(db=db, project_id=membership.project_id)
+    return [_to_invitation_response(inv, db) for inv in list_advisor_invitations(db=db, project_id=membership.project_id)]
 
 @router.post(
     "/projects/{projectId}/advisor-invitations",
@@ -148,7 +175,8 @@ def invite_advisor(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return create_advisor_invitation(db=db, project_id=membership.project_id, request=request, actor=current_user)
+    inv = create_advisor_invitation(db=db, project_id=membership.project_id, request=request, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.post(
     "/projects/{projectId}/advisors/select",
@@ -164,22 +192,29 @@ def select_advisor(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return select_advisor_for_project(db=db, project_id=membership.project_id, request=request, actor=current_user)
+    inv = select_advisor_for_project(db=db, project_id=membership.project_id, request=request, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.get(
     "/projects/{projectId}/advisors/eligible",
     response_model=List[AdvisorProfileResponse],
     status_code=status.HTTP_200_OK,
     summary="List Eligible Advisors for Project Selection",
-    description="Returns verified advisors eligible to be selected for this project (DEF-33)."
+    description="Returns verified advisors with jurisdictional alignment metadata for this project (DEF-33)."
 )
 def get_eligible_advisors(
     projectId: Union[int, str],
+    strict_jurisdiction: bool = Query(False, description="When true, exclude advisors whose declared scope excludes the project's jurisdiction"),
     membership: ProjectMember = Depends(require_project_member),
     db: Session = Depends(get_db)
 ):
+    project = db.query(Project).filter(Project.project_id == membership.project_id).first()
+    proj_jur = project.profile.jurisdiction if (project and project.profile) else None
     advisors = list_advisors(db=db)
-    return [_to_advisor_response(a) for a in advisors]
+    responses = [_to_advisor_response(a, project_jurisdiction=proj_jur) for a in advisors]
+    if strict_jurisdiction and proj_jur:
+        responses = [r for r in responses if r.matches_project_jurisdiction is not False]
+    return responses
 
 @router.post(
     "/projects/{projectId}/advisor-invitations/{invitationId}/resend",
@@ -195,7 +230,8 @@ def resend_invitation(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return resend_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    inv = resend_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.post(
     "/projects/{projectId}/advisor-invitations/{invitationId}/revoke",
@@ -211,7 +247,8 @@ def revoke_invitation(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return revoke_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    inv = revoke_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.get(
     "/projects/{projectId}/advisor-summary",
@@ -253,7 +290,8 @@ def accept_invitation(
 ):
     from app.services.project_service import get_project_by_id
     p_id = get_project_by_id(db=db, project_id=projectId).project_id
-    return accept_advisor_invitation(db=db, project_id=p_id, invitation_id=invitationId, actor=current_user)
+    inv = accept_advisor_invitation(db=db, project_id=p_id, invitation_id=invitationId, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.post(
     "/projects/{projectId}/advisor-invitations/{invitationId}/cancel",
@@ -269,7 +307,8 @@ def cancel_invitation_post(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return cancel_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    inv = cancel_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    return _to_invitation_response(inv, db)
 
 @router.delete(
     "/projects/{projectId}/advisor-invitations/{invitationId}",
@@ -285,5 +324,6 @@ def cancel_invitation_delete(
     membership: ProjectMember = Depends(require_project_owner),
     db: Session = Depends(get_db)
 ):
-    return cancel_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    inv = cancel_advisor_invitation(db=db, project_id=membership.project_id, invitation_id=invitationId, actor=current_user)
+    return _to_invitation_response(inv, db)
 

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, String, Text, UniqueConstraint, CheckConstraint
 from sqlalchemy.orm import relationship
-from app.db.base import Base
+from app.db.base import Base, PK_BIGINT
 
 class Advice(Base):
     __tablename__ = "advice"
@@ -10,7 +10,7 @@ class Advice(Base):
         {"schema": "advice"}
     )
 
-    advice_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    advice_id = Column(PK_BIGINT, primary_key=True, autoincrement=True)
     project_id = Column(BigInteger, ForeignKey("project_management.projects.project_id"), nullable=False, index=True)
     advisor_profile_id = Column(BigInteger, ForeignKey("advisor_management.advisor_profiles.advisor_profile_id"), nullable=False, index=True)
     title = Column(String(250), nullable=False)
@@ -30,7 +30,7 @@ class AdviceSourceLink(Base):
         {"schema": "advice"}
     )
 
-    advice_source_link_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    advice_source_link_id = Column(PK_BIGINT, primary_key=True, autoincrement=True)
     advice_id = Column(BigInteger, ForeignKey("advice.advice.advice_id"), nullable=False)
     source_id = Column(BigInteger, ForeignKey("regulatory.regulatory_sources.source_id"), nullable=False)
     reference_note = Column(Text, nullable=False)

@@ -98,6 +98,8 @@ def get_my_invitations(
             project_id=inv.project_id,
             project_code=proj.project_code if proj else f"PRJ-{inv.project_id}",
             project_name=proj.project_name if proj else f"Project {inv.project_id}",
+            project_jurisdiction=proj.profile.jurisdiction if (proj and proj.profile) else None,
+            builder_organization="FinRegTech ShipYard",
             inviting_user=inviter.full_name if inviter else "Builder",
             access_level=inv.access_level,
             status=inv.invitation_status,
@@ -122,6 +124,12 @@ def get_user_notifications(
     from app.models.project import Project, ProjectMember
 
     notifications = []
+    project_cache = {}
+
+    def _get_proj(pid):
+        if pid not in project_cache:
+            project_cache[pid] = db.query(Project).filter(Project.project_id == pid).first()
+        return project_cache[pid]
 
     # 1. Any invitations for this user's email
     invitations = db.query(AdvisorInvitation).filter(
@@ -129,15 +137,17 @@ def get_user_notifications(
     ).order_by(AdvisorInvitation.created_at.desc()).limit(10).all()
 
     for inv in invitations:
-        proj = db.query(Project).filter(Project.project_id == inv.project_id).first()
+        proj = _get_proj(inv.project_id)
         proj_name = proj.project_name if proj else f"Project {inv.project_id}"
+        proj_code = proj.project_code if proj else f"PRJ-{inv.project_id}"
         notifications.append({
             "id": f"inv-{inv.invitation_id}",
             "invitation_id": inv.invitation_id,
             "type": "INVITATION",
             "title": f"Advisory Invitation: {proj_name}",
-            "message": f"You were invited to project '{proj_name}' with {inv.access_level} access.",
+            "message": f"You were invited to project '{proj_name}' ({proj_code}) with {inv.access_level} access.",
             "project_name": proj_name,
+            "project_code": proj_code,
             "access_level": inv.access_level,
             "status": inv.invitation_status,
             "project_id": inv.project_id,
@@ -147,7 +157,8 @@ def get_user_notifications(
 
     # 2. Recent audit events for projects the user belongs to
     member_projects = db.query(ProjectMember.project_id).filter(
-        ProjectMember.user_id == current_user.user_id
+        ProjectMember.user_id == current_user.user_id,
+        ProjectMember.member_status == "ACTIVE",
     ).all()
     project_ids = [p[0] for p in member_projects]
 
@@ -157,12 +168,14 @@ def get_user_notifications(
         ).order_by(AuditEvent.created_at.desc()).limit(15).all()
 
         for ev in recent_events:
+            proj = _get_proj(ev.project_id) if ev.project_id else None
             notifications.append({
                 "id": f"evt-{ev.audit_event_id}",
                 "type": ev.event_type,
                 "title": ev.event_type.replace("_", " ").title(),
                 "message": ev.event_description,
                 "project_id": ev.project_id,
+                "project_code": proj.project_code if proj else None,
                 "created_at": ev.created_at.isoformat() if ev.created_at else None,
                 "is_read": False
             })

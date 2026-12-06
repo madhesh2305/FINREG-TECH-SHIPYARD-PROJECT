@@ -1,6 +1,6 @@
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 from sqlalchemy.orm import Session
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError, ForbiddenError
 from app.models.identity import User, Role
@@ -81,6 +81,71 @@ def get_project_advisor_slot_summary(db: Session, project_id: int) -> Dict[str, 
         "remaining_slots": max(0, MAX_PROJECT_ADVISORS - len(occupied)),
         "occupied_emails": sorted(occupied),
     }
+
+
+_UK_ADVISOR_HINTS = ("uk", "united kingdom", "fca", "pra", "jmlsg", "bribery act", "mlr 2017", ".co.uk")
+_EU_ADVISOR_HINTS = ("eu", "european union", "eba", "amld", "4amld", "5amld", "6amld", "2023/1113", "mifid", ".eu")
+
+
+def infer_advisor_jurisdiction(advisor: Optional[AdvisorProfile]) -> str:
+    """Infer an advisor's declared jurisdictional scope from profile text without fabricating UK-only defaults."""
+    if not advisor:
+        return "Cross-Jurisdictional / General"
+
+    from app.services.regulatory_service import _normalize_tokens
+
+    text_blob = " ".join(
+        [
+            advisor.specialization or "",
+            advisor.professional_title or "",
+            advisor.bio or "",
+            advisor.organization_name or "",
+        ]
+    )
+    normalized = set(_normalize_tokens(text_blob))
+    lower_blob = text_blob.lower()
+
+    has_uk = "uk" in normalized or any(tok in lower_blob for tok in _UK_ADVISOR_HINTS)
+    has_eu = "eu" in normalized or any(tok in lower_blob for tok in _EU_ADVISOR_HINTS)
+
+    if has_uk and has_eu:
+        return "UK / EU"
+    if has_uk:
+        return "UK"
+    if has_eu:
+        return "EU"
+    if "global" in normalized or "international" in lower_blob:
+        return "Global / International"
+    return "Cross-Jurisdictional / General"
+
+
+def evaluate_advisor_project_eligibility(
+    advisor: Optional[AdvisorProfile],
+    project_jurisdiction: Optional[str],
+) -> Tuple[str, Optional[bool], Optional[str]]:
+    """Compare advisor's inferred jurisdiction against project jurisdiction cleanly."""
+    from app.services.regulatory_service import jurisdictions_match
+
+    adv_jur = infer_advisor_jurisdiction(advisor)
+    if not project_jurisdiction:
+        return adv_jur, None, None
+
+    if adv_jur in ("Cross-Jurisdictional / General", "Global / International"):
+        return (
+            adv_jur,
+            True,
+            f"Advisor lists {adv_jur} scope and may support {project_jurisdiction} projects.",
+        )
+
+    matches = jurisdictions_match(project_jurisdiction, adv_jur)
+    if matches:
+        return adv_jur, True, f"Advisor scope ({adv_jur}) aligns with project jurisdiction ({project_jurisdiction})."
+
+    return (
+        adv_jur,
+        False,
+        f"Cross-jurisdiction selection: Advisor profile lists {adv_jur} scope while project targets {project_jurisdiction}.",
+    )
 
 
 def assert_advisor_slot_available(db: Session, project_id: int, target_email: Optional[str] = None) -> None:
@@ -210,6 +275,17 @@ def create_advisor_invitation(db: Session, project_id: int, request: AdvisorInvi
 
     # NOTE: Do NOT grant ProjectMember access upon invitation or expertise selection;
     # active membership is created ONLY after the advisor accepts the invitation.
+    adv_profile = (
+        db.query(AdvisorProfile).filter(AdvisorProfile.user_id == target_user.user_id).first()
+        if target_user
+        else None
+    )
+    proj_jurisdiction = project.profile.jurisdiction if (project and project.profile) else None
+    adv_jurisdiction, matches_jur, _eligibility_note = evaluate_advisor_project_eligibility(
+        adv_profile, proj_jurisdiction
+    )
+    cross_jurisdiction = matches_jur is False
+
     log_audit_event(
         db=db,
         project_id=project_id,
@@ -217,12 +293,19 @@ def create_advisor_invitation(db: Session, project_id: int, request: AdvisorInvi
         event_type="ADVISOR_INVITED",
         entity_type="ADVISOR_INVITATION",
         entity_id=invitation.invitation_id,
-        event_description=f"Advisor invitation sent to {clean_email} with access {canonical_access}",
+        event_description=(
+            f"Advisor invitation sent to {clean_email} with access {canonical_access}"
+            + (f" (cross-jurisdiction: advisor={adv_jurisdiction}, project={proj_jurisdiction})" if cross_jurisdiction else "")
+        ),
         new_values={
+            "project_code": project.project_code if project else None,
             "advisor_email": invitation.advisor_email,
             "access_level": invitation.access_level,
             "invitation_status": "PENDING",
-            "expires_at": str(invitation.expires_at)
+            "expires_at": str(invitation.expires_at),
+            "project_jurisdiction": proj_jurisdiction,
+            "advisor_jurisdiction": adv_jurisdiction,
+            "cross_jurisdiction_assignment": cross_jurisdiction,
         }
     )
 

@@ -37,11 +37,18 @@ def authenticate_user(db: Session, request: LoginRequest) -> TokenResponse:
     """Validate credentials and return JWT bearer token response."""
     clean_email = request.email.lower().strip()
     user = db.query(User).filter(User.email == clean_email).first()
-    
-    if not user or not verify_password(request.password, user.password_hash):
+
+    if not user:
+        logger.warning("Authentication failed: no account found for email '%s'", clean_email)
+        raise AuthenticationError("Invalid email or password")
+
+    if not verify_password(request.password, user.password_hash):
+        role_hint = user.role.role_name if (user.role and user.role.role_name) else "UNKNOWN"
+        logger.warning("Authentication failed: password mismatch for user_id=%s role=%s", user.user_id, role_hint)
         raise AuthenticationError("Invalid email or password")
 
     if not user.is_active:
+        logger.warning("Authentication blocked: inactive user_id=%s", user.user_id)
         raise InactiveUserError("Your account has been deactivated. Please contact administrator.")
 
     # Determine authoritative role with strong ADVISOR preservation (DEF-23)

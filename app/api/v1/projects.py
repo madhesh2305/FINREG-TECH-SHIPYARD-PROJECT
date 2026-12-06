@@ -41,6 +41,31 @@ def _get_project_advisors(db: Session, project_id: int) -> List[str]:
             advisors.append(name)
     return advisors
 
+def _to_project_response(
+    db: Session,
+    project: Project,
+    *,
+    owner_name: Optional[str] = None,
+    progress_override: Optional[int] = None,
+) -> ProjectResponse:
+    resolved_owner = owner_name or (project.creator.full_name if project.creator else None)
+    return ProjectResponse(
+        project_id=project.project_id,
+        project_name=project.project_name,
+        project_code=project.project_code,
+        status=project.status,
+        created_by=project.created_by,
+        owner_name=resolved_owner,
+        organization="FinRegTech ShipYard",
+        company="FinRegTech ShipYard",
+        created_at=project.created_at,
+        updated_at=project.updated_at,
+        profile=project.profile,
+        progress=progress_override if progress_override is not None else calculate_project_progress(db=db, project_id=project.project_id),
+        assigned_advisors=_get_project_advisors(db=db, project_id=project.project_id),
+    )
+
+
 @router.get(
     "/summary",
     response_model=DashboardSummary,
@@ -68,22 +93,7 @@ def get_projects(
     db: Session = Depends(get_db)
 ):
     projects = list_user_projects(db=db, user=current_user, status=status_filter, search=search)
-    return [
-        ProjectResponse(
-            project_id=p.project_id,
-            project_name=p.project_name,
-            project_code=p.project_code,
-            status=p.status,
-            created_by=p.created_by,
-            owner_name=p.creator.full_name if p.creator else None,
-            created_at=p.created_at,
-            updated_at=p.updated_at,
-            profile=p.profile,
-            progress=calculate_project_progress(db=db, project_id=p.project_id),
-            assigned_advisors=_get_project_advisors(db=db, project_id=p.project_id)
-        )
-        for p in projects
-    ]
+    return [_to_project_response(db, p) for p in projects]
 
 @router.post(
     "",
@@ -98,19 +108,7 @@ def create_new_project(
     db: Session = Depends(get_db)
 ):
     project = create_project(db=db, request=request, creator=current_user)
-    return ProjectResponse(
-        project_id=project.project_id,
-        project_name=project.project_name,
-        project_code=project.project_code,
-        status=project.status,
-        created_by=project.created_by,
-        owner_name=current_user.full_name,
-        created_at=project.created_at,
-        updated_at=project.updated_at,
-        profile=project.profile,
-        progress=0,
-        assigned_advisors=_get_project_advisors(db=db, project_id=project.project_id)
-    )
+    return _to_project_response(db, project, owner_name=current_user.full_name, progress_override=0)
 
 from typing import List, Optional, Union
 
@@ -127,19 +125,7 @@ def get_project(
     db: Session = Depends(get_db)
 ):
     project = get_project_by_id(db=db, project_id=membership.project_id)
-    return ProjectResponse(
-        project_id=project.project_id,
-        project_name=project.project_name,
-        project_code=project.project_code,
-        status=project.status,
-        created_by=project.created_by,
-        owner_name=project.creator.full_name if project.creator else None,
-        created_at=project.created_at,
-        updated_at=project.updated_at,
-        profile=project.profile,
-        progress=calculate_project_progress(db=db, project_id=project.project_id),
-        assigned_advisors=_get_project_advisors(db=db, project_id=project.project_id)
-    )
+    return _to_project_response(db, project)
 
 @router.patch(
     "/{projectId}",
@@ -156,19 +142,7 @@ def patch_project(
     db: Session = Depends(get_db)
 ):
     project = update_project(db=db, project_id=membership.project_id, request=request, actor=current_user)
-    return ProjectResponse(
-        project_id=project.project_id,
-        project_name=project.project_name,
-        project_code=project.project_code,
-        status=project.status,
-        created_by=project.created_by,
-        owner_name=project.creator.full_name if project.creator else None,
-        created_at=project.created_at,
-        updated_at=project.updated_at,
-        profile=project.profile,
-        progress=calculate_project_progress(db=db, project_id=project.project_id),
-        assigned_advisors=_get_project_advisors(db=db, project_id=project.project_id)
-    )
+    return _to_project_response(db, project)
 
 @router.get(
     "/{projectId}/workflow",

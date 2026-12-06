@@ -42,6 +42,63 @@ def calculate_project_progress(db: Session, project_id: int) -> int:
     review_pct = 15 if (reviewed_advice > 0 or decision_count > 0) else 0
     return min(100, req_pct + advice_pct + review_pct)
 
+_SCOPE_STOPWORDS = frozenset({
+    "and", "for", "the", "with", "from", "into", "that", "this", "testing",
+    "test", "project", "based", "compliance", "regulatory", "framework",
+    "systems", "controls", "general", "setup", "program", "programme",
+})
+
+_DOMAIN_PHRASE_BOOSTS = (
+    "travel rule",
+    "crypto-asset",
+    "cryptoasset",
+    "transfer of funds",
+    "wire transfer",
+    "2023/1113",
+    "anti-bribery",
+    "bribery act",
+    "sanctions",
+    "customer due diligence",
+    "beneficial ownership",
+    "suspicious activity",
+)
+
+
+def _extract_meaningful_tokens(text: Optional[str]) -> set[str]:
+    if not text:
+        return set()
+    normalized = (
+        text.lower()
+        .replace("/", " ")
+        .replace("-", " ")
+        .replace("&", " ")
+        .replace("(", " ")
+        .replace(")", " ")
+        .replace(",", " ")
+        .replace(".", " ")
+    )
+    return {
+        tok.strip()
+        for tok in normalized.split()
+        if len(tok.strip()) >= 3 and tok.strip() not in _SCOPE_STOPWORDS
+    }
+
+
+def _score_source_for_project(source, regulatory_scope: Optional[str], description: Optional[str], objectives: Optional[str]) -> int:
+    source_blob = f"{source.topic} {source.source_title} {source.relevance} {source.applicability_rationale or ''}".lower()
+    scope_tokens = _extract_meaningful_tokens(regulatory_scope)
+    context_tokens = _extract_meaningful_tokens(f"{description or ''} {objectives or ''}")
+
+    score = sum(3 for tok in scope_tokens if tok in source_blob)
+    score += sum(2 for tok in (context_tokens - scope_tokens) if tok in source_blob)
+
+    proj_text = f"{regulatory_scope or ''} {description or ''} {objectives or ''}".lower()
+    for phrase in _DOMAIN_PHRASE_BOOSTS:
+        if phrase in proj_text and phrase in source_blob:
+            score += 6
+    return score
+
+
 def create_project(db: Session, request: ProjectCreate, creator: User) -> Project:
     """Transactionally create project, profile, owner membership and audit event."""
     existing = db.query(Project).filter(Project.project_code == request.project_code).first()
@@ -93,21 +150,15 @@ def create_project(db: Session, request: ProjectCreate, creator: User) -> Projec
         RegulatorySource.validation_status == "VALIDATED"
     ).all()
     serialized_sources = serialize_regulatory_sources(db, validated_sources)
-    scope_tokens = {
-        tok.strip().lower()
-        for tok in (profile.regulatory_scope or "").replace("/", " ").replace("&", " ").replace("(", " ").replace(")", " ").split()
-        if len(tok.strip()) >= 3
-    }
     matching_sources = [
         s for s in serialized_sources
         if s.validation_state == "APPROVED" and jurisdictions_match(profile.jurisdiction, s.jurisdiction)
     ]
     matching_sources.sort(
-        key=lambda s: sum(
-            1 for tok in scope_tokens
-            if tok in f"{s.topic} {s.source_title} {s.relevance}".lower()
-        ),
-        reverse=True,
+        key=lambda s: (
+            -_score_source_for_project(s, profile.regulatory_scope, profile.description, profile.objectives),
+            s.source_id,
+        )
     )
     selected_sources = matching_sources[:3]
 
@@ -142,6 +193,7 @@ def create_project(db: Session, request: ProjectCreate, creator: User) -> Projec
             new_values={
                 "requirement_code": baseline_req.requirement_code,
                 "source_id": src.source_id,
+                "source_title": src.source_title,
                 "source_version": src.version_label,
                 "section_reference": src.section_reference or f"Ref: {baseline_req.requirement_code}",
                 "jurisdiction": src.jurisdiction,

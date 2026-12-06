@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 import os
+import re
 import uuid
 from typing import Dict, List, Optional, Tuple
 from fastapi import Request
@@ -24,31 +25,55 @@ from app.services.audit_service import log_audit_event
 from app.security.authorization import verify_object_belongs_to_project
 
 
+_JURISDICTION_ALIASES = {
+    "united kingdom": "uk",
+    "uk": "uk",
+    "great britain": "uk",
+    "gb": "uk",
+    "european union": "eu",
+    "eu": "eu",
+    "eea": "eu",
+    "united states": "us",
+    "usa": "us",
+    "us": "us",
+    "singapore": "sg",
+    "sg": "sg",
+    "global": "global",
+    "international": "global",
+}
+
+_CANONICAL_REGION_TOKENS = frozenset({"uk", "eu", "us", "sg", "global"})
+
+
 def _normalize_tokens(value: Optional[str]) -> List[str]:
     if not value:
         return []
-    raw = value.replace("/", ",").replace("|", ",").replace("&", ",").replace("(", ",").replace(")", ",")
-    tokens = []
-    aliases = {
-        "united kingdom": "uk",
-        "uk": "uk",
-        "great britain": "uk",
-        "gb": "uk",
-        "european union": "eu",
-        "eu": "eu",
-        "united states": "us",
-        "usa": "us",
-        "us": "us",
-        "singapore": "sg",
-        "sg": "sg",
-        "global": "global",
-        "international": "global",
-    }
+    raw = (
+        value.replace("-", ",")
+        .replace("/", ",")
+        .replace("|", ",")
+        .replace("&", ",")
+        .replace("(", ",")
+        .replace(")", ",")
+        .replace(";", ",")
+    )
+    tokens: List[str] = []
     for part in raw.split(","):
         cleaned = " ".join(part.strip().lower().split())
         if not cleaned:
             continue
-        tokens.append(aliases.get(cleaned, cleaned))
+        direct = _JURISDICTION_ALIASES.get(cleaned)
+        if direct:
+            tokens.append(direct)
+            continue
+
+        matched_alias = False
+        for alias_phrase, canonical in _JURISDICTION_ALIASES.items():
+            if re.search(rf"\b{re.escape(alias_phrase)}\b", cleaned):
+                tokens.append(canonical)
+                matched_alias = True
+        if not matched_alias:
+            tokens.append(cleaned)
     return list(dict.fromkeys(tokens))
 
 
@@ -58,6 +83,10 @@ def jurisdictions_match(project_jurisdiction: Optional[str], source_jurisdiction
     src_tokens = set(_normalize_tokens(source_jurisdiction))
     if not proj_tokens or not src_tokens:
         return False
+    proj_regions = proj_tokens & _CANONICAL_REGION_TOKENS
+    src_regions = src_tokens & _CANONICAL_REGION_TOKENS
+    if proj_regions and src_regions:
+        return bool(proj_regions & src_regions)
     return bool(proj_tokens & src_tokens)
 
 

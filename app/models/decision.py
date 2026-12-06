@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, String, Text, CheckConstraint
 from sqlalchemy.orm import relationship
-from app.db.base import Base
+from app.db.base import Base, PK_BIGINT
 
 class Decision(Base):
     __tablename__ = "decisions"
@@ -10,7 +10,7 @@ class Decision(Base):
         {"schema": "decision"}
     )
 
-    decision_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    decision_id = Column(PK_BIGINT, primary_key=True, autoincrement=True)
     project_id = Column(BigInteger, ForeignKey("project_management.projects.project_id"), nullable=False, index=True)
     conflict_gap_id = Column(BigInteger, ForeignKey("ai.conflict_gaps.conflict_gap_id"), nullable=True)
     decided_by = Column(BigInteger, ForeignKey("identity.users.user_id"), nullable=False)

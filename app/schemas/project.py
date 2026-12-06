@@ -47,9 +47,20 @@ class ProjectCreate(BaseModel):
                 data["project_code"] = data["code"]
             if not data.get("project_code"):
                 data["project_code"] = f"PRJ-{uuid.uuid4().hex[:6].upper()}"
-            # Resolve regulatory_scope from type
-            if data.get("type") and data.get("regulatory_scope") in (None, "Anti-Bribery and Corruption (ABC)"):
-                data["regulatory_scope"] = data["type"]
+            # Resolve regulatory_scope from type and optional framework/scope/domain fields
+            base_scope = data.get("regulatory_scope")
+            type_val = data.get("type")
+            extra_scope = data.get("framework") or data.get("scope") or data.get("domain")
+            if type_val and base_scope in (None, "", "Anti-Bribery and Corruption (ABC)"):
+                base_scope = type_val
+            if extra_scope and str(extra_scope).strip():
+                extra_clean = str(extra_scope).strip()
+                if base_scope and extra_clean.lower() not in str(base_scope).lower():
+                    base_scope = f"{base_scope} - {extra_clean}"
+                elif not base_scope:
+                    base_scope = extra_clean
+            if base_scope:
+                data["regulatory_scope"] = base_scope
             # Ensure description
             if not data.get("description"):
                 data["description"] = f"{data.get('project_name')} setup."
@@ -72,6 +83,8 @@ class ProjectResponse(BaseModel):
     status: str
     created_by: int
     owner_name: Optional[str] = None
+    organization: str = "FinRegTech ShipYard"
+    company: str = "FinRegTech ShipYard"
     created_at: datetime
     updated_at: datetime
     profile: Optional[ProjectProfileResponse] = None

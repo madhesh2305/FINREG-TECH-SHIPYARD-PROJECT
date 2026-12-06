@@ -13,6 +13,9 @@ class AdvisorProfileResponse(BaseModel):
     professional_title: str
     specialization: str
     bio: str
+    jurisdiction: str = "Cross-Jurisdictional / General"
+    matches_project_jurisdiction: Optional[bool] = None
+    eligibility_note: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -26,6 +29,10 @@ class AdvisorInvitationResponse(BaseModel):
 
     invitation_id: int
     project_id: int
+    project_code: Optional[str] = None
+    project_name: Optional[str] = None
+    project_jurisdiction: Optional[str] = None
+    builder_organization: str = "FinRegTech ShipYard"
     invited_by: int
     advisor_email: EmailStr
     access_level: str
@@ -49,6 +56,8 @@ class AdvisorInboxInvitation(BaseModel):
     project_id: int
     project_code: str
     project_name: str
+    project_jurisdiction: Optional[str] = None
+    builder_organization: str = "FinRegTech ShipYard"
     inviting_user: str
     access_level: str
     status: str
