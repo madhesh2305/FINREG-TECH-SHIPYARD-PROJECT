@@ -1,5 +1,4 @@
 import { apiCall } from './api.js';
-import { recordAdminAuditLog } from './adminService.js';
 
 export const PROJECT_TOOLS_STORAGE_KEY = 'finreg_project_tools';
 
@@ -182,8 +181,10 @@ export const DEFAULT_CURATED_TOOLS = [
  * Normalizes tool object to ensure all required fields are present
  */
 function normalizeToolRecord(tool) {
+  const canonicalId = tool.tool_id || tool.id || `tool-${Date.now()}`;
   return {
-    id: tool.id || tool.tool_id || `tool-${Date.now()}`,
+    id: canonicalId,
+    tool_id: canonicalId,
     name: tool.name || 'Unnamed Tool',
     provider: tool.provider || tool.developerProvider || 'Verified Provider',
     category: tool.category || 'Compliance',
@@ -206,6 +207,19 @@ function normalizeToolRecord(tool) {
     limitations_notes: tool.limitations_notes || tool.limitations || 'Applicability must be verified for the specific project scope.',
     connection_type: tool.connection_type || 'directory_only',
     version_license_notes: tool.version_license_notes || 'SaaS / Directory Listing',
+    disclaimer: tool.disclaimer || undefined,
+    project_id: tool.project_id ?? undefined,
+    project_code: tool.project_code ?? undefined,
+    usage_status: tool.usage_status || undefined,
+    notes: tool.notes ?? '',
+    added_by_user_id: tool.added_by_user_id ?? undefined,
+    added_by: tool.added_by ?? undefined,
+    added_by_name: tool.added_by_name ?? undefined,
+    added_at: tool.added_at ?? undefined,
+    updated_by_user_id: tool.updated_by_user_id ?? undefined,
+    updated_by: tool.updated_by ?? undefined,
+    updated_at: tool.updated_at ?? undefined,
+    isUsed: Boolean(tool.isUsed || tool.usage_status || tool.project_id !== undefined),
   };
 }
 
@@ -248,7 +262,10 @@ export async function getTools(filters = {}) {
  * Fetches a single tool record by its tool_id via GET /tools/{toolId}
  */
 export async function getToolById(toolId) {
-  const data = await apiCall(`/tools/${toolId}`, 'GET');
+  if (!toolId) {
+    throw new Error('Tool ID is required.');
+  }
+  const data = await apiCall(`/tools/${encodeURIComponent(toolId)}`, 'GET');
   return data ? normalizeToolRecord(data) : null;
 }
 
@@ -258,87 +275,100 @@ export async function getToolById(toolId) {
 export async function getProjectTools(projectId) {
   if (!projectId) return [];
 
-  const data = await apiCall(`/projects/${projectId}/tools`, 'GET');
+  const data = await apiCall(`/projects/${encodeURIComponent(projectId)}/tools`, 'GET');
   const associations = Array.isArray(data) ? data : (Array.isArray(data?.tools) ? data.tools : []);
 
-  const allTools = DEFAULT_CURATED_TOOLS.map(normalizeToolRecord);
-  return associations.map((assoc) => {
-    const tid = assoc.tool_id || assoc.id;
-    const matchedTool = allTools.find((t) => t.id === tid) || {};
-    return normalizeToolRecord({
-      ...matchedTool,
+  return associations.map((assoc) =>
+    normalizeToolRecord({
       ...assoc,
-      id: tid,
-      association_id: assoc.association_id || assoc.id,
-      project_id: assoc.project_id || projectId,
-      tool_id: tid,
-      added_by: assoc.added_by || 'Current Builder',
-      added_at: assoc.added_at || assoc.created_at || new Date().toISOString(),
-      notes: assoc.notes || '',
       isUsed: true,
-    });
-  });
+    })
+  );
 }
 
 /**
  * Associates a catalogue tool with a project via POST /projects/{projectId}/tools
  * Throws API errors cleanly rather than faking local success.
  */
-export async function addProjectTool(projectId, toolId, userEmail = '', notes = '') {
+export async function addProjectTool(projectId, toolId, notesOrOptions = '', usageStatus = 'USED') {
   if (!projectId || !toolId) {
     throw new Error('Project ID and Tool ID are required.');
   }
 
-  const result = await apiCall(`/projects/${projectId}/tools`, 'POST', {
-    tool_id: toolId,
-    notes: notes || undefined,
-  });
-
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      action: 'PROJECT_TOOL_ADDED',
-      event_type: 'Project Tool Association',
-      actor_email: userEmail,
-      affectedResource: `Project ${projectId} / Tool ${toolId}`,
-      details: `Tool "${toolId}" recorded for project "${projectId}" under My Used Tools.`,
-      status: 'SUCCESS',
-    });
+  let resolvedNotes = '';
+  let resolvedStatus = usageStatus || 'USED';
+  if (typeof notesOrOptions === 'object' && notesOrOptions !== null) {
+    resolvedNotes = notesOrOptions.notes || '';
+    resolvedStatus = notesOrOptions.usage_status || resolvedStatus;
+  } else {
+    resolvedNotes = notesOrOptions || '';
   }
 
-  return result;
+  const normalizedNotes = String(resolvedNotes).trim();
+  const payload = {
+    tool_id: toolId,
+    usage_status: String(resolvedStatus).toUpperCase(),
+  };
+  if (normalizedNotes) {
+    payload.notes = normalizedNotes;
+  }
+
+  return await apiCall(`/projects/${encodeURIComponent(projectId)}/tools`, 'POST', payload);
+}
+
+/**
+ * Updates notes or usage_status on a project's recorded tool via PATCH /projects/{projectId}/tools/{toolId}
+ */
+export async function updateProjectTool(projectId, toolId, payload = {}) {
+  if (!projectId || !toolId) {
+    throw new Error('Project ID and Tool ID are required.');
+  }
+
+  const body = {};
+  if ('notes' in payload) {
+    const cleanNotes = payload.notes == null ? '' : String(payload.notes).trim();
+    body.notes = cleanNotes || null;
+  }
+  if ('usage_status' in payload && payload.usage_status) {
+    body.usage_status = String(payload.usage_status).trim().toUpperCase();
+  }
+
+  if (Object.keys(body).length === 0) {
+    throw new Error('Provide notes or usage_status to update.');
+  }
+
+  const data = await apiCall(
+    `/projects/${encodeURIComponent(projectId)}/tools/${encodeURIComponent(toolId)}`,
+    'PATCH',
+    body
+  );
+  return data ? normalizeToolRecord({ ...data, isUsed: true }) : null;
 }
 
 /**
  * Removes a tool association from a project via DELETE /projects/{projectId}/tools/{toolId}
  */
-export async function removeProjectTool(projectId, toolId, userEmail = '') {
+export async function removeProjectTool(projectId, toolId) {
   if (!projectId || !toolId) {
     throw new Error('Project ID and Tool ID are required.');
   }
 
-  const result = await apiCall(`/projects/${projectId}/tools/${toolId}`, 'DELETE');
-
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      action: 'PROJECT_TOOL_REMOVED',
-      event_type: 'Project Tool Association',
-      actor_email: userEmail,
-      affectedResource: `Project ${projectId} / Tool ${toolId}`,
-      details: `Tool "${toolId}" removed from project "${projectId}" tool roster.`,
-      status: 'SUCCESS',
-    });
-  }
-
+  const result = await apiCall(
+    `/projects/${encodeURIComponent(projectId)}/tools/${encodeURIComponent(toolId)}`,
+    'DELETE'
+  );
   return result || { success: true, project_id: projectId, tool_id: toolId };
 }
 
 /**
- * Legacy compatibility export for toggleToolUsage
+ * Legacy compatibility export for toggleToolUsage (requires real projectId)
  */
-export async function toggleToolUsage(toolId, isUsed = true, projectId = 'default', userEmail = 'builder@example.com') {
-  if (isUsed) {
-    return addProjectTool(projectId, toolId, userEmail);
-  } else {
-    return removeProjectTool(projectId, toolId, userEmail);
+export async function toggleToolUsage(toolId, isUsed = true, projectId = null, usageStatus = 'USED') {
+  if (!projectId || projectId === 'default') {
+    throw new Error('A valid Project ID is required to update project tools.');
   }
+  if (isUsed) {
+    return addProjectTool(projectId, toolId, '', usageStatus);
+  }
+  return removeProjectTool(projectId, toolId);
 }

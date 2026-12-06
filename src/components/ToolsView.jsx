@@ -19,6 +19,7 @@ import {
   getTools,
   getProjectTools,
   addProjectTool,
+  updateProjectTool,
   removeProjectTool,
 } from '../services/toolService';
 
@@ -42,6 +43,8 @@ export default function ToolsView({
   const [activeCardId, setActiveCardId] = useState(null);
   const [selectedTool, setSelectedTool] = useState(null);
   const [toolNotesInput, setToolNotesInput] = useState('');
+  const [toolUsageStatus, setToolUsageStatus] = useState('USED');
+  const [isMutatingTool, setIsMutatingTool] = useState(false);
 
   // Master Data States
   const [toolsList, setToolsList] = useState([]);
@@ -57,8 +60,8 @@ export default function ToolsView({
     null;
 
   const currentProjectId = effectiveProject ? (effectiveProject.id || effectiveProject.project_id || effectiveProject.project_code) : null;
-  const isProjectDisabled = (effectiveProject?.status || '').toUpperCase() === 'DISABLED';
-  const userEmail = currentUser?.email || 'builder@finregtech.io';
+  const projectStatusUpper = String(effectiveProject?.status || effectiveProject?.rawStatus || '').toUpperCase();
+  const isProjectDisabled = projectStatusUpper === 'DISABLED' || projectStatusUpper === 'ARCHIVED';
 
   // -------------------------------------------------------------
   // Data Loading
@@ -67,12 +70,29 @@ export default function ToolsView({
     setIsLoading(true);
     setToolsError(null);
     try {
-      const [allCatalogue, usedTools] = await Promise.all([
+      const [catalogueResult, projectToolsResult] = await Promise.allSettled([
         getTools(),
         currentProjectId ? getProjectTools(currentProjectId) : Promise.resolve([]),
       ]);
-      setToolsList(Array.isArray(allCatalogue) ? allCatalogue : []);
-      setProjectTools(Array.isArray(usedTools) ? usedTools : []);
+
+      const errorMessages = [];
+      if (catalogueResult.status === 'fulfilled') {
+        setToolsList(Array.isArray(catalogueResult.value) ? catalogueResult.value : []);
+      } else {
+        setToolsList([]);
+        errorMessages.push(catalogueResult.reason?.message || 'Failed to load curated tools catalogue.');
+      }
+
+      if (projectToolsResult.status === 'fulfilled') {
+        setProjectTools(Array.isArray(projectToolsResult.value) ? projectToolsResult.value : []);
+      } else {
+        setProjectTools([]);
+        errorMessages.push(projectToolsResult.reason?.message || 'Failed to load project tools.');
+      }
+
+      if (errorMessages.length > 0) {
+        setToolsError(errorMessages.join(' · '));
+      }
     } catch (err) {
       console.warn('[ToolsView] Error loading tools data:', err);
       setToolsError(err?.message || 'Failed to load tools from backend.');
@@ -167,52 +187,120 @@ export default function ToolsView({
     setTimeout(() => setToastMsg(null), 3500);
   };
 
-  const handleAddToolToProject = async (tool, customNotes = '') => {
+  const openToolDetails = (tool) => {
+    const tid = tool.id || tool.tool_id;
+    const recorded = projectTools.find((t) => (t.id || t.tool_id) === tid);
+    const merged = recorded ? { ...tool, ...recorded } : tool;
+    setSelectedTool(merged);
+    setToolNotesInput(merged.notes ?? '');
+    setToolUsageStatus(merged.usage_status || 'USED');
+    setToolsError(null);
+  };
+
+  const handleAddToolToProject = async (tool, customNotes = '', customStatus = 'USED') => {
+    if (isMutatingTool) return;
     if (!currentProjectId) {
       showToast('Please select or create an active project before adding a tool.');
       return;
     }
     if (isProjectDisabled) {
-      showToast('Action blocked: This project is disabled and locked in read-only mode.');
+      showToast('Action blocked: This project is disabled or archived and locked in read-only mode.');
       return;
     }
     const targetToolId = tool.id || tool.tool_id;
+    setIsMutatingTool(true);
     setToolsError(null);
     try {
-      await addProjectTool(currentProjectId, targetToolId, userEmail, customNotes);
+      await addProjectTool(currentProjectId, targetToolId, customNotes, customStatus);
       const updated = await getProjectTools(currentProjectId);
-      setProjectTools(Array.isArray(updated) ? updated : []);
+      const nextList = Array.isArray(updated) ? updated : [];
+      setProjectTools(nextList);
+      const recorded = nextList.find((t) => (t.id || t.tool_id) === targetToolId);
+      if (selectedTool && (selectedTool.id || selectedTool.tool_id) === targetToolId) {
+        if (recorded) {
+          setSelectedTool((prev) => (prev ? { ...prev, ...recorded } : prev));
+          setToolNotesInput(recorded.notes ?? '');
+          setToolUsageStatus(recorded.usage_status || customStatus);
+        }
+      }
       showToast(`Tool "${tool.name}" recorded for ${effectiveProject?.name || currentProjectId}!`);
-      setToolNotesInput('');
     } catch (err) {
       console.warn('[ToolsView] Failed to add tool to project:', err);
       const msg = err?.message || 'Backend API error';
       setToolsError(`Failed to record "${tool.name}" for project ${currentProjectId}: ${msg}`);
       showToast(`Error adding "${tool.name}": ${msg}`);
+    } finally {
+      setIsMutatingTool(false);
+    }
+  };
+
+  const handleUpdateToolInProject = async (tool, customNotes = '', customStatus = 'USED') => {
+    if (isMutatingTool) return;
+    if (!currentProjectId) {
+      showToast('Please select or create an active project before updating a tool.');
+      return;
+    }
+    if (isProjectDisabled) {
+      showToast('Action blocked: This project is disabled or archived and locked in read-only mode.');
+      return;
+    }
+    const targetToolId = tool.id || tool.tool_id;
+    setIsMutatingTool(true);
+    setToolsError(null);
+    try {
+      await updateProjectTool(currentProjectId, targetToolId, {
+        notes: customNotes,
+        usage_status: customStatus,
+      });
+      const updated = await getProjectTools(currentProjectId);
+      const nextList = Array.isArray(updated) ? updated : [];
+      setProjectTools(nextList);
+      const recorded = nextList.find((t) => (t.id || t.tool_id) === targetToolId);
+      if (recorded && selectedTool && (selectedTool.id || selectedTool.tool_id) === targetToolId) {
+        setSelectedTool((prev) => (prev ? { ...prev, ...recorded } : prev));
+        setToolNotesInput(recorded.notes ?? '');
+        setToolUsageStatus(recorded.usage_status || customStatus);
+      }
+      showToast(`Updated "${tool.name}" notes and usage status.`);
+    } catch (err) {
+      console.warn('[ToolsView] Failed to update project tool:', err);
+      const msg = err?.message || 'Backend API error';
+      setToolsError(`Failed to update "${tool.name}" for project ${currentProjectId}: ${msg}`);
+      showToast(`Error updating "${tool.name}": ${msg}`);
+    } finally {
+      setIsMutatingTool(false);
     }
   };
 
   const handleRemoveToolFromProject = async (tool) => {
+    if (isMutatingTool) return;
     if (!currentProjectId) {
       showToast('Please select an active project before removing a tool.');
       return;
     }
     if (isProjectDisabled) {
-      showToast('Action blocked: This project is disabled and locked in read-only mode.');
+      showToast('Action blocked: This project is disabled or archived and locked in read-only mode.');
       return;
     }
     const targetToolId = tool.id || tool.tool_id;
+    setIsMutatingTool(true);
     setToolsError(null);
     try {
-      await removeProjectTool(currentProjectId, targetToolId, userEmail);
+      await removeProjectTool(currentProjectId, targetToolId);
       const updated = await getProjectTools(currentProjectId);
       setProjectTools(Array.isArray(updated) ? updated : []);
+      if (selectedTool && (selectedTool.id || selectedTool.tool_id) === targetToolId) {
+        setToolNotesInput('');
+        setToolUsageStatus('USED');
+      }
       showToast(`Tool "${tool.name}" removed from ${effectiveProject?.name || currentProjectId}.`);
     } catch (err) {
       console.warn('[ToolsView] Failed to remove tool from project:', err);
       const msg = err?.message || 'Backend API error';
       setToolsError(`Failed to remove "${tool.name}": ${msg}`);
       showToast(`Error removing "${tool.name}": ${msg}`);
+    } finally {
+      setIsMutatingTool(false);
     }
   };
 
@@ -256,8 +344,10 @@ export default function ToolsView({
   // -------------------------------------------------------------
   if (selectedTool) {
     const targetId = selectedTool.id || selectedTool.tool_id;
-    const isCurrentlyUsed = usedToolIdSet.has(targetId);
-    const statusMeta = getReviewStatusBadge(selectedTool.review_status);
+    const recordedEntry = projectTools.find((t) => (t.id || t.tool_id) === targetId);
+    const displayTool = recordedEntry ? { ...selectedTool, ...recordedEntry } : selectedTool;
+    const isCurrentlyUsed = Boolean(recordedEntry);
+    const statusMeta = getReviewStatusBadge(displayTool.review_status);
     const StatusIcon = statusMeta.icon;
 
     return (
@@ -277,6 +367,7 @@ export default function ToolsView({
             onClick={() => {
               setSelectedTool(null);
               setToolNotesInput('');
+              setToolUsageStatus('USED');
             }}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-700 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-bold text-xs cursor-pointer transition-all group shadow-sm"
           >
@@ -284,6 +375,26 @@ export default function ToolsView({
             <span>Back to tools catalogue</span>
           </button>
         </div>
+
+        {/* API Error Banner inside Detail View */}
+        {toolsError && (
+          <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-rose-300">Tools Service Error</p>
+                <p className="text-slate-300 text-xs mt-0.5">{toolsError}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={loadCatalogueAndProjectTools}
+              className="text-xs text-amber-300 hover:text-white cursor-pointer px-2.5 py-1 rounded border border-amber-700/60"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Top Header Row */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6 pb-6 border-b border-slate-200 dark:border-slate-800">
@@ -295,18 +406,18 @@ export default function ToolsView({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-extrabold tracking-widest text-[#7c4a27] dark:text-amber-400 uppercase">
-                  {selectedTool.category}
+                  {displayTool.category}
                 </span>
                 <span className="text-slate-400 dark:text-slate-600">•</span>
                 <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  {selectedTool.provider}
+                  {displayTool.provider}
                 </span>
               </div>
               <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100 mt-1">
-                {selectedTool.name}
+                {displayTool.name}
               </h1>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 font-medium max-w-2xl leading-relaxed">
-                {selectedTool.short_description || selectedTool.description}
+                {displayTool.short_description || displayTool.description}
               </p>
             </div>
           </div>
@@ -441,34 +552,64 @@ export default function ToolsView({
                 <span className="text-[11px] font-extrabold tracking-widest text-slate-500 uppercase">
                   PROJECT RECORDING FOR:
                 </span>
-                <h4 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2 mt-0.5">
+                <h4 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2 mt-0.5">
                   <span>{effectiveProject?.name || 'No project selected'}</span>
                   {isCurrentlyUsed && (
                     <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                      <Check className="w-3 h-3" /> Recorded in Project
+                      <Check className="w-3 h-3" /> Recorded ({displayTool.usage_status || 'USED'})
                     </span>
                   )}
                 </h4>
+                {isCurrentlyUsed && (displayTool.added_by_name || displayTool.added_by || displayTool.added_at) && (
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Recorded by {displayTool.added_by_name || displayTool.added_by || 'Project Owner'}
+                    {displayTool.added_at ? ` · ${new Date(displayTool.added_at).toLocaleString()}` : ''}
+                  </p>
+                )}
               </div>
 
               {isProjectDisabled && (
                 <span className="text-xs font-bold text-rose-500 flex items-center gap-1">
-                  <AlertTriangle className="w-4 h-4" /> Project is locked / disabled
+                  <AlertTriangle className="w-4 h-4" /> Project is locked / read-only ({projectStatusUpper})
                 </span>
               )}
             </div>
 
-            {!isCurrentlyUsed ? (
-              <div className="space-y-3">
-                <input
-                  type="text"
-                  value={toolNotesInput}
-                  disabled={isProjectDisabled}
-                  onChange={(e) => setToolNotesInput(e.target.value)}
-                  placeholder="Optional note: Why is this tool used? (e.g. 'PEP checks for tier-1 merchants')"
-                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161619] text-slate-900 dark:text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
-                />
-                <div className="flex justify-end gap-3">
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[10px] font-mono uppercase tracking-wider text-slate-500 font-bold mb-1">
+                    Usage Status
+                  </label>
+                  <select
+                    value={toolUsageStatus}
+                    disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
+                    onChange={(e) => setToolUsageStatus(e.target.value)}
+                    className="w-full px-3 py-2.5 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161619] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                  >
+                    <option value="USED">USED — Actively Used</option>
+                    <option value="CONSIDERED">CONSIDERED — Under Evaluation</option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[10px] font-mono uppercase tracking-wider text-slate-500 font-bold mb-1">
+                    Implementation / Evaluation Notes (max 2000 chars)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={2000}
+                    value={toolNotesInput}
+                    disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
+                    onChange={(e) => setToolNotesInput(e.target.value)}
+                    placeholder="Optional note: Why is this tool used or considered? (leave blank to clear)"
+                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161619] text-slate-900 dark:text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              {!isCurrentlyUsed ? (
+                <div className="flex justify-end gap-3 pt-1">
                   <button
                     type="button"
                     onClick={() => setSelectedTool(null)}
@@ -478,40 +619,49 @@ export default function ToolsView({
                   </button>
                   <button
                     type="button"
-                    disabled={isProjectDisabled || !currentProjectId}
-                    onClick={() => handleAddToolToProject(selectedTool, toolNotesInput)}
+                    disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
+                    onClick={() => handleAddToolToProject(displayTool, toolNotesInput, toolUsageStatus)}
                     className="px-5 py-2 text-xs font-extrabold rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 flex items-center gap-1.5 cursor-pointer shadow-md transition-transform hover:scale-[1.01]"
                   >
                     <Plus className="w-4 h-4" />
-                    <span>Add to {effectiveProject?.name || 'Project'}</span>
+                    <span>{isMutatingTool ? 'Saving...' : `Add to ${effectiveProject?.name || 'Project'}`}</span>
                   </button>
                 </div>
-              </div>
-            ) : (
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-2">
-                <p className="text-xs text-slate-500">
-                  This tool is currently recorded as part of your project&apos;s compliance software stack.
-                </p>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedTool(null)}
-                    className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
-                  >
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isProjectDisabled}
-                    onClick={() => handleRemoveToolFromProject(selectedTool)}
-                    className="px-4 py-2 text-xs font-bold rounded-xl border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1.5 cursor-pointer transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Remove from Project</span>
-                  </button>
+              ) : (
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-2">
+                  <p className="text-xs text-slate-500">
+                    This tool is recorded as part of your project&apos;s compliance software stack.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTool(null)}
+                      className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
+                      onClick={() => handleUpdateToolInProject(displayTool, toolNotesInput, toolUsageStatus)}
+                      className="px-4 py-2 text-xs font-extrabold rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>{isMutatingTool ? 'Saving...' : 'Save Note'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
+                      onClick={() => handleRemoveToolFromProject(displayTool)}
+                      className="px-4 py-2 text-xs font-bold rounded-xl border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Remove from Project</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -804,7 +954,10 @@ export default function ToolsView({
         ) : (
           filteredTools.map((tool) => {
             const targetId = tool.id || tool.tool_id;
-            const isUsedInProject = usedToolIdSet.has(targetId);
+            const recordedCardEntry = projectTools.find((t) => (t.id || t.tool_id) === targetId);
+            const isUsedInProject = Boolean(recordedCardEntry);
+            const cardNotes = recordedCardEntry?.notes || tool.notes;
+            const cardUsageStatus = recordedCardEntry?.usage_status || tool.usage_status;
             const statusMeta = getReviewStatusBadge(tool.review_status);
             const StatusIcon = statusMeta.icon;
             const isActive = activeCardId === targetId;
@@ -866,10 +1019,10 @@ export default function ToolsView({
                     </span>
                   </div>
 
-                  {/* Display Builder Note if in My Used Tools */}
-                  {tool.notes && (
+                  {/* Display Builder Note if recorded in Project */}
+                  {cardNotes && (
                     <div className="mt-3 p-2 rounded-lg bg-amber-500/5 border border-amber-500/20 text-[11px] text-amber-300/90 italic">
-                      &quot;{tool.notes}&quot;
+                      &quot;{cardNotes}&quot;
                     </div>
                   )}
                 </div>
@@ -880,7 +1033,7 @@ export default function ToolsView({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedTool(tool);
+                      openToolDetails(tool);
                     }}
                     className="flex-1 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-stone-50 dark:bg-slate-800/80 hover:bg-stone-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer transition-colors"
                   >
@@ -890,29 +1043,31 @@ export default function ToolsView({
                   {isUsedInProject ? (
                     <button
                       type="button"
-                      disabled={isProjectDisabled}
+                      disabled={isProjectDisabled || isMutatingTool}
                       title="Click to remove from project"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleRemoveToolFromProject(tool);
                       }}
-                      className="px-3 py-2 rounded-xl text-xs font-bold bg-emerald-500/10 hover:bg-rose-500/10 border border-emerald-500/30 hover:border-rose-500/30 text-emerald-400 hover:text-rose-400 flex items-center gap-1 cursor-pointer transition-colors group"
+                      className="px-3 py-2 rounded-xl text-xs font-bold bg-emerald-500/10 hover:bg-rose-500/10 disabled:opacity-50 border border-emerald-500/30 hover:border-rose-500/30 text-emerald-400 hover:text-rose-400 flex items-center gap-1 cursor-pointer transition-colors group"
                     >
                       <Check className="w-3.5 h-3.5 group-hover:hidden" />
                       <Trash2 className="w-3.5 h-3.5 hidden group-hover:inline" />
-                      <span className="group-hover:hidden">Used</span>
+                      <span className="group-hover:hidden">
+                        {cardUsageStatus === 'CONSIDERED' ? 'Considered' : 'Used'}
+                      </span>
                       <span className="hidden group-hover:inline">Remove</span>
                     </button>
                   ) : (
                     <button
                       type="button"
-                      disabled={isProjectDisabled || !currentProjectId}
+                      disabled={isProjectDisabled || !currentProjectId || isMutatingTool}
                       title={currentProjectId ? `Add tool to ${effectiveProject?.name || currentProjectId}` : 'Select a project first'}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleAddToolToProject(tool);
+                        handleAddToolToProject(tool, '', 'USED');
                       }}
-                      className="px-3 py-2 rounded-xl text-xs font-bold bg-amber-500/10 hover:bg-amber-500 border border-amber-500/30 hover:border-amber-500 text-amber-400 hover:text-slate-950 flex items-center gap-1 cursor-pointer transition-all"
+                      className="px-3 py-2 rounded-xl text-xs font-bold bg-amber-500/10 hover:bg-amber-500 disabled:opacity-50 border border-amber-500/30 hover:border-amber-500 text-amber-400 hover:text-slate-950 flex items-center gap-1 cursor-pointer transition-all"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>Use</span>
