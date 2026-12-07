@@ -137,17 +137,11 @@ export async function getProjectMembers(projectId) {
  * - During project creation before a project ID exists (or if projectId === 'new-project'),
  *   skips the placeholder route (which 404s) and queries GET /advisors directly.
  */
-export async function getEligibleAdvisors(projectId = null) {
+export async function getEligibleAdvisors(projectId = null, strictJurisdiction = false) {
   if (projectId && projectId !== 'new-project') {
-    try {
-      const data = await apiCall(`/projects/${projectId}/advisors/eligible`, 'GET');
-      const list = Array.isArray(data) ? data : (Array.isArray(data?.advisors) ? data.advisors : []);
-      if (list.length > 0) {
-        return list;
-      }
-    } catch (err) {
-      console.info('[advisorService] getEligibleAdvisors fallback to /advisors');
-    }
+    const suffix = strictJurisdiction ? '?strict_jurisdiction=true' : '';
+    const data = await apiCall(`/projects/${encodeURIComponent(projectId)}/advisors/eligible${suffix}`, 'GET');
+    return Array.isArray(data) ? data : (Array.isArray(data?.advisors) ? data.advisors : []);
   }
 
   return await getAdvisors();

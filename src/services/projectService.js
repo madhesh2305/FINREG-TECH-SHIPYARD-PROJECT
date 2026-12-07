@@ -231,6 +231,7 @@ export function normalizeProject(p, fallbackPayload = {}) {
   return {
     ...p,
     id: displayId,
+    project_code: displayId,
     project_id: pId || displayId,
     name: p.project_name || p.name || fallbackPayload.name || 'Compliance Project',
     project_name: p.project_name || p.name || fallbackPayload.name || 'Compliance Project',
@@ -242,6 +243,8 @@ export function normalizeProject(p, fallbackPayload = {}) {
     owner: p.owner || p.owner_name || fallbackPayload.owner || 'Project Owner',
     owner_name: p.owner_name || p.owner || fallbackPayload.owner || 'Project Owner',
     ownerEmail: (p.ownerEmail || fallbackPayload.ownerEmail || '').toLowerCase(),
+    organization: p.organization || p.company || fallbackPayload.organization || fallbackPayload.company || 'FinRegTech ShipYard',
+    company: p.company || p.organization || fallbackPayload.company || fallbackPayload.organization || 'FinRegTech ShipYard',
     jurisdiction: p.profile?.jurisdiction || p.jurisdiction || fallbackPayload.jurisdiction || 'United Kingdom - FCA',
     description: p.profile?.description || p.description || fallbackPayload.description || 'Compliance regulatory project.',
     created_at: p.created_at || (rawCreated && !isNaN(new Date(rawCreated).getTime()) ? new Date(rawCreated).toISOString() : new Date().toISOString()),

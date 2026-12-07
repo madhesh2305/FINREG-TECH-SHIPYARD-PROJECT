@@ -1,81 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Search, ShieldCheck, Check, ArrowLeft, ArrowRight } from 'lucide-react';
-import { getRegulatoryRequirements } from '../services/regulatoryService';
-
-const CANONICAL_REGULATORY_REQUIREMENTS = [
-  {
-    id: 'REQ-001',
-    requirement: 'Financial Crime Systems and Controls Auditability',
-    authority: 'FCA',
-    jurisdiction: 'United Kingdom',
-    source: 'FCA Handbook',
-    reference: 'SYSC 6.1.1R',
-    dateVersion: 'Release 126 · Oct 2026',
-    layer: 'FCA Rules / Principles',
-    applicability: 'All UK-authorised firms carrying on regulated activities',
-    validationStatus: 'Validated',
-    validationBadge: 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
-    dotColor: 'bg-emerald-500',
-    description: 'A firm must maintain comprehensive, verifiable systems and controls to counter the risk that the firm might be used to further financial crime.',
-    officialSource: 'https://www.handbook.fca.org.uk/handbook/SYSC/6/1.html',
-    notesLimitations: 'Validated by supervisory data management. Interpretation requires human review prior to production audit submission.',
-    topic: 'Financial Crime / AML',
-  },
-  {
-    id: 'REQ-002',
-    requirement: 'Customer Due Diligence & Ongoing Verification',
-    authority: 'JMLSG / FCA',
-    jurisdiction: 'United Kingdom',
-    source: 'JMLSG Guidance Part I',
-    reference: 'Chapter 5.3',
-    dateVersion: '2026 Revision',
-    layer: 'Industry Guidance',
-    applicability: 'Firms establishing business relationships or executing occasional transactions above regulatory thresholds',
-    validationStatus: 'Validated',
-    validationBadge: 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
-    dotColor: 'bg-emerald-500',
-    description: 'Firms must establish appropriate risk-based customer due diligence measures, including verifying beneficial ownership before onboarding.',
-    officialSource: 'https://www.jmlsg.org.uk/guidance/current-guidance/',
-    notesLimitations: 'Applies across all banking and investment entities under UK MLR 2017.',
-    topic: 'Customer Due Diligence',
-  },
-  {
-    id: 'REQ-003',
-    requirement: 'Transfer of Funds Information Requirement (Travel Rule)',
-    authority: 'EBA',
-    jurisdiction: 'European Union',
-    source: 'Regulation EU 2023/1113',
-    reference: 'Article 4 & Article 14',
-    dateVersion: 'Regulation 2023/1113',
-    layer: 'EU Regulation',
-    applicability: 'Payment service providers and crypto-asset service providers in EU member states',
-    validationStatus: 'Validated',
-    validationBadge: 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
-    dotColor: 'bg-emerald-500',
-    description: 'Requires payment service providers to ensure transfers of funds are accompanied by full payer and payee identity data.',
-    officialSource: 'https://eur-lex.europa.eu/eli/reg/2023/1113/oj',
-    notesLimitations: 'Cross-border transfers to third countries require enhanced verification protocols.',
-    topic: 'Payments / Crypto',
-  },
-  {
-    id: 'REQ-004',
-    requirement: 'Ongoing Transaction Scrutiny & Sanctions Screening',
-    authority: 'FCA',
-    jurisdiction: 'United Kingdom',
-    source: 'FCA Handbook',
-    reference: 'SYSC 6.3.7R',
-    dateVersion: 'Release 126 · Oct 2026',
-    layer: 'FCA Rules / Principles',
-    applicability: 'All UK-regulated deposit-taking and payment institutions',
-    validationStatus: 'Review due',
-    validationBadge: 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-    dotColor: 'bg-amber-500',
-    description: 'Firms must put in place policies and procedures to ensure automated daily screening of account holders against consolidated international sanctions lists.',
-    officialSource: 'https://www.handbook.fca.org.uk/handbook/SYSC/6/3.html',
-    notesLimitations: 'Currently flagged for supervisory review due to updated UK-OFSI sanctions lists.',
-    topic: 'Sanctions & Screening',
-  },
-];
+import React, { useState, useEffect, useCallback } from 'react';
+import { Search, ShieldCheck, Check, ArrowLeft, ArrowRight, ExternalLink, FileText, AlertCircle } from 'lucide-react';
+import { getRegulatoryRequirements, openRegulatorySourceDocument } from '../services/regulatoryService';
 
 export default function RegulatorySupportView({ isDarkMode, initialRequirementId, onNavigateTab }) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -90,55 +15,64 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
   const [selectedRequirement, setSelectedRequirement] = useState(null);
   const [isSourceModalOpen, setIsSourceModalOpen] = useState(false);
 
-  // Master Regulatory Library Data initialized with canonical validated fallback records
-  const [requirementsList, setRequirementsList] = useState(CANONICAL_REGULATORY_REQUIREMENTS);
+  // Live Regulatory Requirements from backend
+  const [requirementsList, setRequirementsList] = useState([]);
+  const [requirementsError, setRequirementsError] = useState('');
+  const [requirementsLoading, setRequirementsLoading] = useState(true);
+
+  const fetchReqs = useCallback(async () => {
+    setRequirementsLoading(true);
+    setRequirementsError('');
+    try {
+      const liveData = await getRegulatoryRequirements();
+      if (Array.isArray(liveData)) {
+        const mapped = liveData.map((item, idx) => {
+          const rawAuth = String(item.authority || 'FCA').trim();
+          const rawLayer = String(item.category || item.layer || '').trim();
+          const vStatus = item.validationStatus || item.status || 'Validated';
+          const isReviewDue = vStatus === 'Review due' || vStatus === 'PENDING' || vStatus === 'CHANGES_REQUESTED';
+
+          return {
+            id: item.id || item.code || `REQ-${140 + idx}`,
+            requirement: item.title || item.requirement || 'Regulatory requirement',
+            authority: rawAuth,
+            jurisdiction: item.jurisdiction || 'Cross-Jurisdictional',
+            source: item.source || item.provenance || 'Curated Regulatory Source',
+            reference: item.sectionReference || item.code || item.reference || '—',
+            dateVersion: item.dateVersion || item.lastReviewed || 'Active Release',
+            layer: rawLayer || 'Regulatory Rules / Principles',
+            applicability: item.applicability || 'Applicable within mapped regulatory jurisdiction and project scope.',
+            validationStatus: vStatus,
+            validationBadge: isReviewDue
+              ? 'border-amber-800/80 bg-amber-950/60 text-amber-400'
+              : 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
+            dotColor: isReviewDue ? 'bg-amber-500' : 'bg-emerald-500',
+            description: item.description || '',
+            officialSource: item.officialSource || item.sourceUrl || item.source_url || 'Linked source record available',
+            sourceUrl: item.sourceUrl || item.source_url || '',
+            sourceId: item.source_id || item.sourceId || null,
+            hasStoredDocument: Boolean(item.hasStoredDocument || item.has_stored_document),
+            documentDownloadUrl: item.documentDownloadUrl || item.document_download_url || '',
+            documentName: item.documentName || item.document_name || `${item.code || 'source'}.pdf`,
+            notesLimitations: item.notesLimitations || 'This prototype does not claim legal validation. Interpretation and final applicability require appropriate human review.',
+            topic: item.topic || 'General',
+          };
+        });
+        setRequirementsList(mapped);
+      } else {
+        setRequirementsList([]);
+      }
+    } catch (err) {
+      setRequirementsError(err?.message || 'Unable to load regulatory requirements from backend.');
+      setRequirementsList([]);
+    } finally {
+      setRequirementsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let isMounted = true;
-    async function fetchReqs() {
-      try {
-        const liveData = await getRegulatoryRequirements();
-        if (isMounted && Array.isArray(liveData) && liveData.length > 0) {
-          // Normalize API items to frontend view schema
-          const mapped = liveData.map((item, idx) => {
-            const rawAuth = String(item.authority || 'FCA').trim();
-            const rawLayer = String(item.category || item.layer || '').trim();
-            const inferredJurisdiction =
-              item.jurisdiction ||
-              (rawAuth.toUpperCase().includes('EBA') || rawLayer.toUpperCase().includes('EU')
-                ? 'European Union'
-                : 'United Kingdom');
-
-            return {
-              id: item.id || `REQ-${140 + idx}`,
-              requirement: item.title || item.requirement || 'Regulatory requirement',
-              authority: rawAuth,
-              jurisdiction: inferredJurisdiction,
-              source: item.source || item.provenance || 'FCA Handbook',
-              reference: item.code || item.reference || 'SYSC 6.1',
-              dateVersion: item.dateVersion || item.lastReviewed || 'Release 126 · Sep 2026',
-              layer: rawLayer || 'FCA Rules / Principles',
-              applicability: item.applicability || 'Applicable to all UK-authorised firms conducting customer onboarding',
-              validationStatus: item.validationStatus || item.status || 'Validated',
-              validationBadge: (item.validationStatus === 'Review due' || item.status === 'Review due')
-                ? 'border-amber-800/80 bg-amber-950/60 text-amber-400'
-                : 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400',
-              dotColor: (item.validationStatus === 'Review due' || item.status === 'Review due') ? 'bg-amber-500' : 'bg-emerald-500',
-              description: item.description || '',
-              officialSource: item.officialSource || 'Linked source record available in prototype',
-              notesLimitations: item.notesLimitations || 'This prototype does not claim legal validation. Interpretation and final applicability require appropriate human review.',
-              topic: item.topic || 'General',
-            };
-          });
-          setRequirementsList(mapped);
-        }
-      } catch (err) {
-        console.warn('[RegulatorySupportView] API load warning, retaining canonical requirements:', err);
-      }
-    }
     fetchReqs();
-    return () => { isMounted = false; };
-  }, []);
+  }, [fetchReqs]);
 
   useEffect(() => {
     if (initialRequirementId) {
@@ -330,8 +264,40 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
               <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
                 OFFICIAL SOURCE
               </div>
-              <div className="text-sm text-slate-200 mt-1">
-                {selectedRequirement.officialSource || 'Linked source record available in prototype'}
+              <div className="text-sm text-slate-200 mt-1 flex flex-wrap items-center gap-3">
+                {selectedRequirement.sourceUrl && /^https?:\/\//i.test(selectedRequirement.sourceUrl) ? (
+                  <a
+                    href={selectedRequirement.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-amber-400 hover:text-amber-300 underline underline-offset-2 font-semibold"
+                  >
+                    <span>{selectedRequirement.officialSource || selectedRequirement.sourceUrl}</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                ) : (
+                  <span>{selectedRequirement.officialSource || 'Linked source record available'}</span>
+                )}
+                {selectedRequirement.hasStoredDocument && selectedRequirement.sourceId && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await openRegulatorySourceDocument(
+                          selectedRequirement.sourceId,
+                          false,
+                          selectedRequirement.documentName
+                        );
+                      } catch (err) {
+                        setToastMsg(err?.message || 'Unable to open stored regulatory document.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Open Stored PDF</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -495,8 +461,41 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
                 </div>
               </div>
 
-              {/* Modal Footer with Done Button */}
-              <div className="px-6 sm:px-8 pb-7 pt-2 flex items-center justify-end">
+              {/* Modal Footer with Source Actions & Done Button */}
+              <div className="px-6 sm:px-8 pb-7 pt-2 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedRequirement.sourceUrl && /^https?:\/\//i.test(selectedRequirement.sourceUrl) && (
+                    <a
+                      href={selectedRequirement.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-700 bg-slate-800/90 hover:bg-slate-700 text-slate-100 font-semibold text-xs transition-colors"
+                    >
+                      <span>Open Official URL</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                  {selectedRequirement.hasStoredDocument && selectedRequirement.sourceId && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await openRegulatorySourceDocument(
+                            selectedRequirement.sourceId,
+                            true,
+                            selectedRequirement.documentName
+                          );
+                        } catch (err) {
+                          setToastMsg(err?.message || 'Unable to download source document.');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-amber-700/70 bg-amber-950/50 hover:bg-amber-900/50 text-amber-300 font-semibold text-xs transition-colors cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Download Stored PDF</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => setIsSourceModalOpen(false)}
@@ -531,6 +530,28 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
           Find requirements with clear provenance and source-level traceability.
         </p>
       </div>
+
+      {requirementsError && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300">
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{requirementsError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={fetchReqs}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {requirementsLoading && requirementsList.length === 0 && !requirementsError && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161619] px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+          Loading live curated regulatory requirements...
+        </div>
+      )}
 
       {/* Filter Controls Row matching uploaded image */}
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 pt-1">

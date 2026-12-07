@@ -216,6 +216,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
   const [eligibleAdvisors, setEligibleAdvisors] = useState([]);
   const [selectedAdvisorForProject, setSelectedAdvisorForProject] = useState(null);
   const [isLoadingEligibleAdvisors, setIsLoadingEligibleAdvisors] = useState(false);
+  const [strictJurisdictionFilter, setStrictJurisdictionFilter] = useState(false);
   const [isSubmittingCreateProject, setIsSubmittingCreateProject] = useState(false);
 
   // Projects list initialized to empty array (ready for live backend API data)
@@ -632,7 +633,10 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       name: newProjectName.trim(),
       project_name: newProjectName.trim(),
       type: newProjectType,
-      regulatory_scope: newProjectType,
+      ...(newProjectDomain.trim() ? { framework: newProjectDomain.trim(), domain: newProjectDomain.trim() } : {}),
+      regulatory_scope: newProjectDomain.trim()
+        ? `${newProjectType} - ${newProjectDomain.trim()}`
+        : newProjectType,
       description: newProjectDescription.trim() || 'Newly created regulatory project.',
       jurisdiction: newProjectJurisdiction.trim() || 'United Kingdom - FCA',
       owner: creatorName,
@@ -2016,89 +2020,147 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
               {/* STEP 2: SELECT COMPLIANCE ADVISOR (DEF-33) */}
               {createProjectStep === 2 && (
                 <div className="rounded-2xl border border-slate-800/90 bg-[#161619] p-6 sm:p-8 space-y-6 text-left shadow-xl animate-fadeIn">
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                     <div>
                       <h2 className="text-lg sm:text-xl font-bold text-slate-100">
                         Select Compliance Advisor
                       </h2>
                       <p className="text-xs text-slate-400 mt-1">
-                        Choose an eligible expert to advise on regulatory requirements for <strong>{newProjectName || 'your project'}</strong>, or skip to assign later.
+                        Choose an eligible expert to advise on regulatory requirements for <strong>{newProjectName || 'your project'}</strong> ({newProjectJurisdiction || 'Jurisdiction not set'}), or skip to assign later.
                       </p>
                     </div>
-                    {selectedAdvisorForProject && (
-                      <span className="px-2.5 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-400 text-xs font-semibold">
-                        1 Selected
-                      </span>
-                    )}
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none bg-[#121214] border border-slate-800 px-3 py-1.5 rounded-lg">
+                        <input
+                          type="checkbox"
+                          checked={strictJurisdictionFilter}
+                          onChange={(e) => setStrictJurisdictionFilter(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-amber-500 cursor-pointer"
+                        />
+                        <span>Strict jurisdiction match</span>
+                      </label>
+                      {selectedAdvisorForProject && (
+                        <span className="px-2.5 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-400 text-xs font-semibold">
+                          1 Selected
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {isLoadingEligibleAdvisors ? (
-                    <div className="py-12 text-center text-slate-400 text-sm">
-                      <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-400" />
-                      Loading eligible advisors...
-                    </div>
-                  ) : eligibleAdvisors.length === 0 ? (
-                    <div className="p-6 rounded-xl border border-slate-800 bg-[#121214] text-center text-slate-400 text-sm space-y-2">
-                      <p className="font-medium text-slate-300">No eligible advisors found at this time.</p>
-                      <p className="text-xs text-slate-500">You can proceed to create your project and invite advisors anytime from the platform.</p>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {eligibleAdvisors.map((adv) => {
-                        const advId = adv.id || adv.advisor_id || adv.user_id;
-                        const isSelected = selectedAdvisorForProject && (
-                          selectedAdvisorForProject.id === advId ||
-                          selectedAdvisorForProject.advisor_id === advId ||
-                          selectedAdvisorForProject.user_id === advId
-                        );
-                        const advName = adv.full_name || adv.name || adv.advisor_name || 'Compliance Specialist';
-                        const advRole = adv.specialization || adv.role || 'Regulatory Advisor';
-                        const advDomain = adv.domain || adv.jurisdiction || 'UK / FCA & AML';
-                        const advEmail = adv.email || adv.contact_email || '';
+                  {(() => {
+                    const checkJurMatch = (adv) => {
+                      if (typeof adv.matches_project_jurisdiction === 'boolean') {
+                        return adv.matches_project_jurisdiction;
+                      }
+                      const projJur = (newProjectJurisdiction || '').toLowerCase();
+                      const advJur = (adv.jurisdiction || '').toLowerCase();
+                      if (!projJur || !advJur || advJur.includes('cross') || advJur.includes('general') || advJur.includes('global')) {
+                        return true;
+                      }
+                      const projIsEU = projJur.includes('eu') || projJur.includes('european');
+                      const projIsUK = projJur.includes('uk') || projJur.includes('united kingdom') || projJur.includes('fca');
+                      const advIsEU = advJur.includes('eu') || advJur.includes('european') || advJur.includes('eba');
+                      const advIsUK = advJur.includes('uk') || advJur.includes('united kingdom') || advJur.includes('fca') || advJur.includes('pra');
+                      if (projIsEU && advIsEU) return true;
+                      if (projIsUK && advIsUK) return true;
+                      return advJur.includes(projJur) || projJur.includes(advJur);
+                    };
 
-                        return (
-                          <div
-                            key={advId}
-                            onClick={() => {
-                              if (isSelected) {
-                                setSelectedAdvisorForProject(null);
-                              } else {
-                                setSelectedAdvisorForProject(adv);
-                              }
-                            }}
-                            className={`p-4 rounded-xl border transition-all cursor-pointer text-left space-y-2 ${
-                              isSelected
-                                ? 'bg-amber-500/10 border-amber-500 ring-2 ring-amber-500/30'
-                                : 'bg-[#121214] border-slate-800 hover:border-slate-700'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-3">
-                                <div className="w-8 h-8 rounded-lg bg-[#96562c] text-white font-bold text-xs flex items-center justify-center">
-                                  {advName.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase()}
+                    const displayedAdvisors = strictJurisdictionFilter
+                      ? eligibleAdvisors.filter((adv) => checkJurMatch(adv))
+                      : eligibleAdvisors;
+
+                    if (isLoadingEligibleAdvisors) {
+                      return (
+                        <div className="py-12 text-center text-slate-400 text-sm">
+                          <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-400" />
+                          Loading eligible advisors...
+                        </div>
+                      );
+                    }
+                    if (displayedAdvisors.length === 0) {
+                      return (
+                        <div className="p-6 rounded-xl border border-slate-800 bg-[#121214] text-center text-slate-400 text-sm space-y-2">
+                          <p className="font-medium text-slate-300">No eligible advisors match this jurisdiction filter.</p>
+                          <p className="text-xs text-slate-500">Uncheck strict jurisdiction matching or proceed to create your project and invite advisors later.</p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {displayedAdvisors.map((adv) => {
+                          const advId = adv.id || adv.advisor_id || adv.user_id;
+                          const isSelected = selectedAdvisorForProject && (
+                            selectedAdvisorForProject.id === advId ||
+                            selectedAdvisorForProject.advisor_id === advId ||
+                            selectedAdvisorForProject.user_id === advId
+                          );
+                          const advName = adv.full_name || adv.name || adv.advisor_name || 'Compliance Specialist';
+                          const advRole = adv.specialization || adv.role || 'Regulatory Advisor';
+                          const advJurisdiction = adv.jurisdiction || 'Cross-Jurisdictional / General';
+                          const matchesJur = checkJurMatch(adv);
+                          const advEmail = adv.email || adv.contact_email || '';
+
+                          return (
+                            <div
+                              key={advId}
+                              onClick={() => {
+                                if (isSelected) {
+                                  setSelectedAdvisorForProject(null);
+                                } else {
+                                  setSelectedAdvisorForProject(adv);
+                                }
+                              }}
+                              className={`p-4 rounded-xl border transition-all cursor-pointer text-left space-y-2 ${
+                                isSelected
+                                  ? 'bg-amber-500/10 border-amber-500 ring-2 ring-amber-500/30'
+                                  : 'bg-[#121214] border-slate-800 hover:border-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-3">
+                                  <div className="w-8 h-8 rounded-lg bg-[#96562c] text-white font-bold text-xs flex items-center justify-center">
+                                    {advName.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase()}
+                                  </div>
+                                  <div>
+                                    <h4 className="text-sm font-bold text-slate-100">{advName}</h4>
+                                    <span className="text-[11px] text-amber-400 font-medium">{advRole}</span>
+                                  </div>
                                 </div>
-                                <div>
-                                  <h4 className="text-sm font-bold text-slate-100">{advName}</h4>
-                                  <span className="text-[11px] text-amber-400 font-medium">{advRole}</span>
-                                </div>
+                                <input
+                                  type="radio"
+                                  name="selectedAdvisor"
+                                  checked={!!isSelected}
+                                  onChange={() => {}}
+                                  className="w-4 h-4 text-amber-500 accent-amber-500 cursor-pointer"
+                                />
                               </div>
-                              <input
-                                type="radio"
-                                name="selectedAdvisor"
-                                checked={!!isSelected}
-                                onChange={() => {}}
-                                className="w-4 h-4 text-amber-500 accent-amber-500 cursor-pointer"
-                              />
+                              <div className="text-xs text-slate-400 space-y-1 pt-1 border-t border-slate-800/60">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <span>
+                                    Jurisdiction: <span className="text-slate-300 font-medium">{advJurisdiction}</span>
+                                  </span>
+                                  {matchesJur ? (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950/60 text-emerald-300 border border-emerald-800/60">
+                                      Jurisdiction Match
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/60 text-amber-300 border border-amber-800/60">
+                                      Cross-Jurisdiction
+                                    </span>
+                                  )}
+                                </div>
+                                {adv.eligibility_note && (
+                                  <div className="text-[11px] text-slate-400">{adv.eligibility_note}</div>
+                                )}
+                                {advEmail && <div className="text-slate-500 font-mono text-[11px]">{advEmail}</div>}
+                              </div>
                             </div>
-                            <div className="text-xs text-slate-400 space-y-0.5 pt-1 border-t border-slate-800/60">
-                              <div>Scope: <span className="text-slate-300 font-medium">{advDomain}</span></div>
-                              {advEmail && <div className="text-slate-500 font-mono text-[11px]">{advEmail}</div>}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
 
                   {/* Skip Option */}
                   <div
@@ -2531,6 +2593,87 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                         )}
                       </div>
                     </div>
+                  </div>
+
+                  {/* Mapped Project Regulatory Requirements */}
+                  <div className={`mt-6 rounded-2xl border p-5 sm:p-6 ${
+                    isDarkMode
+                      ? 'bg-[#1a1a1e] border-slate-800 shadow-sm'
+                      : 'bg-white border-stone-200/90 shadow-xs'
+                  }`}>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3 mb-4">
+                      <div>
+                        <h2 className={`text-xs font-bold tracking-wider uppercase ${
+                          isDarkMode ? 'text-amber-300/90' : 'text-slate-500'
+                        }`}>
+                          MAPPED REGULATORY REQUIREMENTS ({projectRequirementsList.length})
+                        </h2>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Project-scoped regulatory obligations derived from project jurisdiction, sector, and scope.
+                        </p>
+                      </div>
+                    </div>
+
+                    {projectRequirementsList.length === 0 ? (
+                      <div className="py-4 text-xs text-slate-500 dark:text-slate-400 italic">
+                        No project-mapped requirements returned yet for this project.
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {projectRequirementsList.map((req, idx) => {
+                          const reqCode = req.requirement_code || req.code || `REQ-${idx + 1}`;
+                          const reqTitle = req.title || req.requirement || 'Regulatory Requirement';
+                          const reqSource = req.source || req.source_title || req.authority || 'Curated Regulatory Source';
+                          const reqJurisdiction = req.jurisdiction || selectedProject?.jurisdiction || '—';
+                          const reqAppStatus = req.applicability_status || 'UNDER_REVIEW';
+                          const reqStatus = req.requirement_status || req.status || 'OPEN';
+                          const reqNotes = req.applicability || req.description || req.rationale || '';
+                          return (
+                            <div
+                              key={req.id || reqCode || idx}
+                              className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#141418] space-y-2"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[11px] font-mono font-bold text-[#96562c] dark:text-amber-400">
+                                      {reqCode}
+                                    </span>
+                                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                                      {reqTitle}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    Source: <span className="font-medium text-slate-700 dark:text-slate-300">{reqSource}</span>
+                                    {' · '}
+                                    Jurisdiction: <span className="font-medium text-slate-700 dark:text-slate-300">{reqJurisdiction}</span>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                                    reqAppStatus === 'APPLICABLE'
+                                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                                      : reqAppStatus === 'NOT_APPLICABLE'
+                                      ? 'bg-slate-500/10 text-slate-500 dark:text-slate-400 border-slate-500/30'
+                                      : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                                  }`}>
+                                    {reqAppStatus}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                                    {reqStatus}
+                                  </span>
+                                </div>
+                              </div>
+                              {reqNotes && (
+                                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                  {reqNotes}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

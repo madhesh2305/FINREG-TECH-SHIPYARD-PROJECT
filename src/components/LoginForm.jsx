@@ -742,34 +742,32 @@ export default function LoginForm({ isDarkMode = true }) {
                   </div>
                 </div>
 
-                {/* Admin ID */}
+                {/* Admin ID (optional display identifier) */}
                 <div className="space-y-1.5 text-left">
                   <label htmlFor="admin-id" className="block text-xs sm:text-sm font-semibold text-slate-200">
-                    Admin ID
+                    Admin ID <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
                   </label>
                   <input
                     id="admin-id"
                     type="text"
-                    required
                     value={adminId}
                     onChange={(e) => setAdminId(e.target.value)}
-                    placeholder="Company-issued administrator ID"
+                    placeholder="Optional reference ID"
                     className="w-full px-4 py-3 rounded-xl text-xs sm:text-sm bg-[#121214] border border-slate-700/80 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
                   />
                 </div>
 
-                {/* Admin Access Key */}
+                {/* Admin Access Key (optional) */}
                 <div className="space-y-1.5 text-left">
                   <label htmlFor="admin-key" className="block text-xs sm:text-sm font-semibold text-slate-200">
-                    Admin Access Key
+                    Admin Access Key <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
                   </label>
                   <input
                     id="admin-key"
                     type="text"
-                    required
                     value={adminAccessKey}
                     onChange={(e) => setAdminAccessKey(e.target.value)}
-                    placeholder="Enter company-issued access key"
+                    placeholder="Optional access key"
                     className="w-full px-4 py-3 rounded-xl text-xs sm:text-sm bg-[#121214] border border-slate-700/80 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
                   />
                 </div>

@@ -43,7 +43,7 @@ import {
   openProjectAttachment,
   downloadProjectAttachment,
 } from '../services/projectService';
-import { getRegulatoryRequirements } from '../services/regulatoryService';
+import { getAdvisorProjectRequirements } from '../services/regulatoryService';
 import { ADVISOR_PROFILES } from './AdvisorExpertiseView';
 
 const ADVISOR_REVIEWS_STORAGE_KEY = 'finreg_advisor_reviews';
@@ -183,82 +183,109 @@ export default function AdvisorDashboardView({
         getAdvisorInboxInvitations().catch(() => []),
       ]);
 
-      const acceptedIds = new Set();
-      const pendingIds = new Set();
+      const acceptedKeys = new Set();
+      const pendingKeys = new Set();
+      const addKey = (set, ...vals) => {
+        vals.forEach((v) => {
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            set.add(String(v).trim().toUpperCase());
+          }
+        });
+      };
+
       if (Array.isArray(liveInvitations)) {
         for (const inv of liveInvitations) {
-          const pid = String(inv.project_id || inv.projectId || inv.project_code || '');
-          if (!pid) continue;
           const st = (inv.status || inv.invitation_status || '').toUpperCase();
           if (st === 'ACCEPTED') {
-            acceptedIds.add(pid);
+            addKey(acceptedKeys, inv.project_id, inv.projectId, inv.project_code);
           } else if (st === 'PENDING' || st === 'INVITED') {
-            pendingIds.add(pid);
+            addKey(pendingKeys, inv.project_id, inv.projectId, inv.project_code);
           }
         }
       }
 
-      const mapped = Array.isArray(liveProjects)
-        ? liveProjects.map((p) => {
-            const pid = p.id || p.project_id || p.project_code;
-            const pidStr = String(pid || '');
-            // ADV-INVITE-04 / ADV-INVITE-06: Only show Active when invitation acceptance or active membership is confirmed
-            const hasPendingInvite = pendingIds.has(pidStr);
-            const hasAcceptedAccess =
-              !hasPendingInvite &&
-              (acceptedIds.has(pidStr) ||
-                (p.invitation_status || '').toUpperCase() === 'ACCEPTED' ||
-                (p.membership_status || '').toUpperCase() === 'ACTIVE');
+      const seenKeys = new Set();
+      const mapped = [];
+      if (Array.isArray(liveProjects)) {
+        for (const p of liveProjects) {
+          const pNum = p.project_id ?? null;
+          const canonicalCode =
+            p.project_code ||
+            p.code ||
+            (p.id && String(p.id).startsWith('PRJ-') ? String(p.id) : null) ||
+            (pNum ? `PRJ-${pNum}` : String(p.id || ''));
 
-            const displayStatus = hasAcceptedAccess
-              ? (p.status || 'Active')
-              : hasPendingInvite
-              ? 'Pending Invitation'
-              : 'Awaiting Acceptance';
+          const keysToCheck = [pNum, canonicalCode, p.id]
+            .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+            .map((v) => String(v).trim().toUpperCase());
 
-            const statusColor = hasAcceptedAccess
-              ? 'bg-emerald-950/40 text-emerald-400 border-emerald-800/50'
-              : 'bg-amber-950/40 text-amber-400 border-amber-800/50';
-            const dotColor = hasAcceptedAccess ? 'bg-emerald-400' : 'bg-amber-400';
+          if (keysToCheck.some((k) => seenKeys.has(k))) continue;
+          keysToCheck.forEach((k) => seenKeys.add(k));
 
-            return {
-              id: pid,
-              project_id: p.project_id || pid,
-              name: p.name || `Project ${pid}`,
-              company: p.company || p.jurisdiction || 'FinRegTech Platform',
-              domain: p.domain || p.type || currentExpertise?.cleanDomain || 'Regulatory Advisory',
-              nextAction: hasAcceptedAccess
-                ? 'Review project requirements & provide compliance guidance'
-                : 'Accept project invitation in Invitations tab before submitting advice',
-              type: p.type || p.project_type || 'AML / CTF',
-              status: displayStatus,
-              hasAcceptedAccess,
-              hasPendingInvite,
-              statusColor,
-              dotColor,
-              owner: p.owner || p.creator_name || 'Project Owner',
-              lastUpdated: p.updated_at
-                ? new Date(p.updated_at).toLocaleDateString('en-GB')
-                : p.created_at
-                ? new Date(p.created_at).toLocaleDateString('en-GB')
-                : 'Recently updated',
-            };
-          })
-        : [];
+          const hasPendingInvite = keysToCheck.some((k) => pendingKeys.has(k));
+          const hasAcceptedAccess =
+            !hasPendingInvite &&
+            (keysToCheck.some((k) => acceptedKeys.has(k)) ||
+              (p.invitation_status || '').toUpperCase() === 'ACCEPTED' ||
+              (p.membership_status || '').toUpperCase() === 'ACTIVE');
 
-      // Include projects from live accepted invitations not returned by /projects
-      const seenIds = new Set(mapped.map((p) => String(p.id || p.project_id)));
+          const displayStatus = hasAcceptedAccess
+            ? (p.status || 'Active')
+            : hasPendingInvite
+            ? 'Pending Invitation'
+            : 'Awaiting Acceptance';
+
+          const statusColor = hasAcceptedAccess
+            ? 'bg-emerald-950/40 text-emerald-400 border-emerald-800/50'
+            : 'bg-amber-950/40 text-amber-400 border-amber-800/50';
+          const dotColor = hasAcceptedAccess ? 'bg-emerald-400' : 'bg-amber-400';
+
+          mapped.push({
+            id: canonicalCode,
+            project_code: canonicalCode,
+            project_id: pNum || canonicalCode,
+            name: p.name || p.project_name || `Project ${canonicalCode}`,
+            company: p.organization || p.company || p.builder_organization || 'FinRegTech ShipYard',
+            jurisdiction: p.profile?.jurisdiction || p.project_jurisdiction || p.jurisdiction || 'Cross-Jurisdictional',
+            domain: p.domain || p.type || currentExpertise?.cleanDomain || 'Regulatory Advisory',
+            nextAction: hasAcceptedAccess
+              ? 'Review project requirements & provide compliance guidance'
+              : 'Accept project invitation in Invitations tab before submitting advice',
+            type: p.type || p.project_type || 'AML / CTF',
+            status: displayStatus,
+            hasAcceptedAccess,
+            hasPendingInvite,
+            statusColor,
+            dotColor,
+            owner: p.owner || p.owner_name || p.creator_name || 'Project Owner',
+            lastUpdated: p.updated_at
+              ? new Date(p.updated_at).toLocaleDateString('en-GB')
+              : p.created_at
+              ? new Date(p.created_at).toLocaleDateString('en-GB')
+              : 'Recently updated',
+          });
+        }
+      }
+
+      // Include projects from live accepted invitations not returned by /projects (deduplicated across both project_id and project_code)
       if (Array.isArray(liveInvitations)) {
         for (const inv of liveInvitations) {
           const invStatus = (inv.status || inv.invitation_status || '').toUpperCase();
-          const pid = inv.project_id || inv.projectId;
-          if (invStatus === 'ACCEPTED' && pid && !seenIds.has(String(pid))) {
-            seenIds.add(String(pid));
+          const pNum = inv.project_id || inv.projectId;
+          const pCode = inv.project_code || (pNum ? `PRJ-${pNum}` : '');
+          const keys = [pNum, pCode]
+            .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+            .map((v) => String(v).trim().toUpperCase());
+
+          if (invStatus === 'ACCEPTED' && keys.length > 0 && !keys.some((k) => seenKeys.has(k))) {
+            keys.forEach((k) => seenKeys.add(k));
             mapped.push({
-              id: pid,
-              project_id: pid,
-              name: inv.project_name || inv.projectName || `Project #${pid}`,
-              company: inv.builder_organization || 'FinRegTech Platform',
+              id: pCode || String(pNum),
+              project_code: pCode || String(pNum),
+              project_id: pNum || pCode,
+              name: inv.project_name || inv.projectName || `Project ${pCode || pNum}`,
+              company: inv.builder_organization || 'FinRegTech ShipYard',
+              jurisdiction: inv.project_jurisdiction || 'Cross-Jurisdictional',
               domain: currentExpertise?.cleanDomain || 'Regulatory Advisory',
               nextAction: 'Review project requirements & provide compliance guidance',
               type: 'AML / CTF',
@@ -384,10 +411,13 @@ export default function AdvisorDashboardView({
         const mapped = live.map((item) => ({
           id: `ADV-${item.advice_id}`,
           advice_id: item.advice_id,
+          requirement_id: item.requirement_id ?? null,
+          requirement_code: item.requirement_code ?? null,
           project: activeProject?.name || `Project ${item.project_id}`,
           projectId: item.project_id,
+          projectCode: activeProject?.project_code || activeProject?.id || `PRJ-${item.project_id}`,
           requirement: item.title,
-          reqCode: `ADV-${item.advice_id}`,
+          reqCode: item.requirement_code || `ADV-${item.advice_id}`,
           source: item.source_links?.[0]?.source_title || 'Regulatory Standard',
           authority: 'Compliance Authority',
           adviceSubmitted: item.advice_text,
@@ -499,13 +529,20 @@ export default function AdvisorDashboardView({
       return;
     }
 
-    const reqId = selectedRequirement?.id || selectedRequirement?.code || null;
+    const reqNumericId =
+      typeof selectedRequirement?.requirement_id === 'number'
+        ? selectedRequirement.requirement_id
+        : Number.isInteger(Number(selectedRequirement?.requirement_id)) && Number(selectedRequirement?.requirement_id) > 0
+        ? Number(selectedRequirement.requirement_id)
+        : undefined;
+    const reqCode = selectedRequirement?.requirement_code || selectedRequirement?.code || undefined;
     const reqTitle = selectedRequirement?.title || selectedRequirement?.requirement || 'Advisory Compliance Review';
     const title = reqTitle.length >= 3 ? reqTitle : `Review: ${reqTitle}`;
 
     const apiPayload = {
       title,
-      requirement_id: reqId,
+      ...(reqNumericId !== undefined ? { requirement_id: reqNumericId } : {}),
+      ...(reqCode ? { requirement_code: reqCode } : {}),
       advice_text: text,
       recommendation: rec,
       assumptions: referenceAttachment.trim() || 'No explicit operational assumptions noted.',
@@ -528,6 +565,7 @@ export default function AdvisorDashboardView({
       await submitProjectAdvice(targetProjId, apiPayload);
       showToast(`Advice submitted successfully for "${title}"!`);
       await loadProjectAdviceList(targetProjId);
+      await loadScopedRequirements();
 
       // Clear only the current requirement's draft upon verified backend persistence
       setAdviceDraftsByKey((prev) => ({
@@ -593,10 +631,63 @@ export default function AdvisorDashboardView({
     markAllNotificationsRead().catch(() => {});
   };
 
-  // 4 Metric Stat Cards matching media_1791949893756_6c538f7d.png & ADVICE-02
+  // Scoped Requirements List loaded strictly per accepted project (GET /advisors/me/requirements)
+  const [requirementsList, setRequirementsList] = useState([]);
+  const [requirementsError, setRequirementsError] = useState(null);
+
+  const loadScopedRequirements = async () => {
+    const pid = activeProject?.project_id || activeProject?.project_code || activeProject?.id;
+    if (!pid || !activeProject?.hasAcceptedAccess) {
+      setRequirementsList([]);
+      setRequirementsError(null);
+      return;
+    }
+    try {
+      setRequirementsError(null);
+      const live = await getAdvisorProjectRequirements(pid);
+      const mapped = (Array.isArray(live) ? live : []).map((r, i) => ({
+        id: r.requirement_code || String(r.requirement_id || `REQ-${i + 1}`),
+        requirement_id: r.requirement_id,
+        requirement_code: r.requirement_code || `REQ-${i + 1}`,
+        code: r.requirement_code || `REQ-${i + 1}`,
+        title: r.requirement_title || r.title || 'Regulatory requirement',
+        requirement: r.requirement_title || r.title || 'Regulatory requirement',
+        projectName: r.project_name || activeProject?.name || 'Assigned Compliance Project',
+        projectCode: r.project_code || activeProject?.project_code || activeProject?.id || '',
+        description: r.requirement_text || r.applicability_notes || 'Project-mapped regulatory obligation.',
+        source: r.source_title
+          ? `${r.source_title}${r.section_reference ? ` (${r.section_reference})` : ''}`
+          : (r.section_reference || r.source_code || 'Assigned Regulatory Source'),
+        source_id: r.source_id,
+        jurisdiction: r.jurisdiction || activeProject?.jurisdiction || '',
+        applicability_status: r.applicability_status || 'UNDER_REVIEW',
+        requirement_status: r.requirement_status || 'OPEN',
+        status: r.requirement_status || 'OPEN',
+      }));
+      setRequirementsList(mapped);
+    } catch (err) {
+      setRequirementsList([]);
+      setRequirementsError(err?.message || 'Unable to load project regulatory requirements.');
+    }
+  };
+
+  useEffect(() => {
+    loadScopedRequirements();
+  }, [activeProject]);
+
+  // 4 Metric Stat Cards computed from live assigned projects & requirements
   const submittedCount = reviewsList.filter((r) => r.status === 'Submitted' || r.status === 'Accepted' || r.status === 'Pending Review').length;
   const assignedCount = assignedProjectsFullList.filter((p) => p.hasAcceptedAccess).length;
-  const pendingCount = Math.max(0, (assignedCount > 0 ? 1 : 0) - (submittedCount > 0 ? 1 : 0));
+  const pendingCount = requirementsList.filter((r) => {
+    const reqSt = String(r.requirement_status || r.status || 'OPEN').toUpperCase();
+    if (reqSt === 'COMPLETED') return false;
+    const hasSubmittedAdvice = reviewsList.some(
+      (rev) =>
+        (rev.requirement_id && r.requirement_id && Number(rev.requirement_id) === Number(r.requirement_id)) ||
+        (rev.requirement_code && r.requirement_code && String(rev.requirement_code) === String(r.requirement_code))
+    );
+    return !hasSubmittedAdvice;
+  }).length;
   const metricsData = [
     {
       label: 'Assigned Projects',
@@ -623,51 +714,6 @@ export default function AdvisorDashboardView({
       sub: 'Actionable builder requests',
     },
   ];
-
-  // Scoped Requirements List with canonical fallback and live synchronization (ADV-MEMBERSHIP-02)
-  const [requirementsList, setRequirementsList] = useState([
-    {
-      id: 'REQ-001',
-      title: 'Financial Crime Systems and Controls Auditability',
-      requirement: 'Financial Crime Systems and Controls Auditability',
-      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
-      description: 'Audit trail logging for financial crime systems and controls under SYSC 6.1.',
-      source: 'FCA Handbook SYSC 6.1.1R',
-      status: 'Review due',
-    },
-    {
-      id: 'REQ-002',
-      title: 'Customer Due Diligence & Ongoing Verification',
-      requirement: 'Customer Due Diligence & Ongoing Verification',
-      projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
-      description: 'Customer identification and beneficial ownership verification procedures.',
-      source: 'JMLSG Guidance Part I Ch 5',
-      status: 'Review due',
-    },
-  ]);
-
-  useEffect(() => {
-    let isMounted = true;
-    async function loadReqs() {
-      try {
-        const live = await getRegulatoryRequirements();
-        if (isMounted && Array.isArray(live) && live.length > 0) {
-          const mapped = live.map((r, i) => ({
-            id: r.id || `REQ-00${i + 1}`,
-            title: r.title || r.requirement || 'Regulatory requirement',
-            requirement: r.requirement || r.title || 'Regulatory requirement',
-            projectName: activeProject?.name || assignedProjectsFullList[0]?.name || 'Assigned Compliance Project',
-            description: r.description || r.applicability || 'Supervisory requirement assigned for advisor review.',
-            source: r.source || r.reference || 'FCA / JMLSG Handbook',
-            status: r.status || r.validationStatus || 'Review due',
-          }));
-          setRequirementsList(mapped);
-        }
-      } catch (_) {}
-    }
-    loadReqs();
-    return () => { isMounted = false; };
-  }, [assignedProjectsFullList, activeProject]);
 
 
 
@@ -1409,14 +1455,22 @@ export default function AdvisorDashboardView({
                   </p>
                 </div>
 
-                {/* 4 Metadata Columns Grid matching Image 1 */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-6 py-6 border-y border-slate-800/80 my-4">
+                {/* Metadata Columns Grid */}
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-6 py-6 border-y border-slate-800/80 my-4">
                   <div>
                     <span className="text-[10px] font-mono font-bold tracking-widest text-slate-500 uppercase block mb-1.5">
                       COMPANY
                     </span>
                     <p className="text-sm font-semibold text-white">
-                      {activeProject?.company || 'Northbank Financial'}
+                      {activeProject?.company || 'FinRegTech ShipYard'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-mono font-bold tracking-widest text-slate-500 uppercase block mb-1.5">
+                      JURISDICTION
+                    </span>
+                    <p className="text-sm font-semibold text-amber-300">
+                      {activeProject?.jurisdiction || 'Cross-Jurisdictional'}
                     </p>
                   </div>
                   <div>
@@ -1424,7 +1478,7 @@ export default function AdvisorDashboardView({
                       RELEVANT DOMAIN
                     </span>
                     <p className="text-sm font-semibold text-white">
-                      {currentExpertise.cleanDomain || 'Financial Crime Compliance'}
+                      {activeProject?.type || currentExpertise.cleanDomain || 'Financial Crime Compliance'}
                     </p>
                   </div>
                   <div>
@@ -1461,19 +1515,24 @@ export default function AdvisorDashboardView({
                         </div>
                       ) : (
                         requirementsList.map((req, idx) => (
-                          <div key={idx} className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 flex items-center justify-between gap-4 mb-2 last:mb-0">
-                            <div className="flex items-center gap-3">
+                          <div key={req.requirement_id || req.id || idx} className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 flex items-center justify-between gap-4 mb-2 last:mb-0">
+                            <div className="flex items-center gap-3 min-w-0">
                               <span className="text-xs font-mono font-bold text-[#c58d31] uppercase shrink-0">
-                                {req.code || req.id}
+                                {req.requirement_code || req.code || req.id}
                               </span>
-                              <span className="font-semibold text-white text-xs sm:text-sm">
+                              <span className="font-semibold text-white text-xs sm:text-sm truncate">
                                 {req.title || req.requirement}
                               </span>
                             </div>
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#281d11] border border-amber-700/50 text-amber-400 shrink-0">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                              <span>{req.status || 'Review due'}</span>
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-800/80 border border-slate-700 text-slate-300">
+                                {req.applicability_status || 'UNDER_REVIEW'}
+                              </span>
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#281d11] border border-amber-700/50 text-amber-400">
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                                <span>{req.requirement_status || req.status || 'OPEN'}</span>
+                              </span>
+                            </div>
                           </div>
                         ))
                       )}
@@ -1599,11 +1658,12 @@ export default function AdvisorDashboardView({
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[750px]">
+                      <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[820px]">
                         <thead>
                           <tr className="border-b border-slate-800 bg-slate-900/60 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
                             <th className="py-4 px-6">PROJECT</th>
                             <th className="py-4 px-6">COMPANY</th>
+                            <th className="py-4 px-6">JURISDICTION</th>
                             <th className="py-4 px-6">STATUS</th>
                             <th className="py-4 px-6">OWNER</th>
                             <th className="py-4 px-6">LAST UPDATED</th>
@@ -1612,17 +1672,20 @@ export default function AdvisorDashboardView({
                         </thead>
                         <tbody className="divide-y divide-slate-800/60 font-medium">
                           {assignedProjectsFullList.map((proj) => (
-                            <tr key={proj.id} className="hover:bg-slate-800/30 transition-colors">
+                            <tr key={proj.project_code || proj.id} className="hover:bg-slate-800/30 transition-colors">
                               <td className="py-4 px-6">
                                 <div className="font-bold text-slate-100 text-sm sm:text-base">
                                   {proj.name}
                                 </div>
                                 <div className="text-xs font-mono text-slate-500 mt-0.5">
-                                  {proj.id}
+                                  {proj.project_code || proj.id}
                                 </div>
                               </td>
                               <td className="py-4 px-6 text-slate-300 font-medium text-xs sm:text-sm">
                                 {proj.company}
+                              </td>
+                              <td className="py-4 px-6 text-amber-300/90 font-medium text-xs sm:text-sm">
+                                {proj.jurisdiction || 'Cross-Jurisdictional'}
                               </td>
                               <td className="py-4 px-6">
                                 <span className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold border ${proj.statusColor}`}>
@@ -1676,45 +1739,70 @@ export default function AdvisorDashboardView({
 
               {/* Requirements Table Card matching Image 3 (DEF-01) */}
               <div className="rounded-2xl border border-slate-800/90 bg-[#131519] shadow-lg p-6 overflow-hidden">
+                {requirementsError && (
+                  <div className="mb-4 p-3.5 rounded-xl border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300 font-medium">
+                    {requirementsError}
+                  </div>
+                )}
                 {requirementsList.length === 0 ? (
                   <div className="py-14 px-6 text-center">
                     <Shield className="w-12 h-12 text-slate-600 mx-auto mb-3 stroke-[1.5]" />
                     <h3 className="text-lg font-bold text-slate-200">No Requirements to Review</h3>
                     <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-md mx-auto">
-                      You have not been assigned to any project requirements yet. Once assigned to a compliance project, relevant requirements and topics will appear here.
+                      You have not been assigned to any accepted project requirements yet. Once a project invitation is accepted, its mapped regulatory requirements will appear here.
                     </p>
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[780px]">
+                    <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[920px]">
                       <thead>
                         <tr className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-500 pb-4">
                           <th className="py-3 px-4">RELEVANT REQUIREMENT OR TOPIC</th>
                           <th className="py-3 px-4">ASSIGNED PROJECT</th>
-                          <th className="py-3 px-4">DESCRIPTION</th>
-                          <th className="py-3 px-4">SUPPORTING SOURCE / REFERENCE</th>
+                          <th className="py-3 px-4">SUPPORTING SOURCE / JURISDICTION</th>
+                          <th className="py-3 px-4">APPLICABILITY</th>
+                          <th className="py-3 px-4">STATUS</th>
                           <th className="py-3 px-4 text-right"></th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60 font-medium">
                         {requirementsList.map((req, idx) => (
-                          <tr key={req.id || idx} className="hover:bg-slate-800/20 transition-colors">
+                          <tr key={req.requirement_id || req.id || idx} className="hover:bg-slate-800/20 transition-colors">
                             <td className="py-4 px-4">
                               <div className="font-bold text-white text-sm">
                                 {req.title || req.requirement}
                               </div>
                               <div className="text-xs font-mono text-slate-500 mt-0.5">
-                                {req.id || req.code}
+                                {req.requirement_code || req.code || req.id}
                               </div>
+                              {req.description && (
+                                <p className="text-xs text-slate-400 font-normal mt-1 max-w-[280px] line-clamp-2">
+                                  {req.description}
+                                </p>
+                              )}
                             </td>
                             <td className="py-4 px-4 text-slate-300 font-medium text-xs sm:text-sm">
-                              {activeProject?.name || assignedProjectsFullList[0]?.name || req.projectName || 'Assigned Project'}
-                            </td>
-                            <td className="py-4 px-4 text-slate-300 font-normal text-xs sm:text-sm max-w-[240px]">
-                              {req.description}
+                              <div>{activeProject?.name || req.projectName || 'Assigned Project'}</div>
+                              {req.projectCode && (
+                                <div className="text-[11px] font-mono text-slate-500 mt-0.5">{req.projectCode}</div>
+                              )}
                             </td>
                             <td className="py-4 px-4 text-slate-300 font-medium text-xs sm:text-sm">
-                              {req.source}
+                              <div>{req.source}</div>
+                              {req.jurisdiction && (
+                                <div className="text-[11px] text-amber-400/90 mt-0.5">{req.jurisdiction}</div>
+                              )}
+                            </td>
+                            <td className="py-4 px-4">
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-slate-800/80 border border-slate-700 text-slate-200">
+                                {req.applicability_status || 'UNDER_REVIEW'}
+                              </span>
+                            </td>
+                            <td className="py-4 px-4">
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-[#281d11] border border-amber-700/50 text-amber-300">
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                                <span>{req.requirement_status || req.status || 'OPEN'}</span>
+                              </span>
                             </td>
                             <td className="py-4 px-4 text-right">
                               <button

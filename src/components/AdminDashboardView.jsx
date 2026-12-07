@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Menu,
   Bell,
@@ -42,8 +42,16 @@ import {
   getAdminAdvisorInvitations,
   provisionAdmin,
   getAdminAuditEvents,
-  recordAdminAuditLog,
 } from '../services/adminService';
+import {
+  getRegulatorySources,
+  createRegulatorySource,
+  approveRegulatorySource,
+  rejectRegulatorySource,
+  requestRegulatorySourceChanges,
+  uploadRegulatorySourceDocument,
+  openRegulatorySourceDocument,
+} from '../services/regulatoryService';
 
 export default function AdminDashboardView({
   isDarkMode = true,
@@ -360,7 +368,7 @@ export default function AdminDashboardView({
     return inv.status.toLowerCase() === advisorInvitationStatusFilter.toLowerCase();
   });
 
-  // Regulatory Data Management state matching Images 1, 2, & 3
+  // Regulatory Data Management state (live backend /regulatory/sources)
   const [isAddSourceModalOpen, setIsAddSourceModalOpen] = useState(false);
   const [inspectingSource, setInspectingSource] = useState(null);
   const [newSourceForm, setNewSourceForm] = useState({
@@ -374,171 +382,159 @@ export default function AdminDashboardView({
     officialUrl: '',
     documentName: '',
   });
+  const [newSourcePdfFile, setNewSourcePdfFile] = useState(null);
+  const [isAddingSource, setIsAddingSource] = useState(false);
+  const [regulatorySources, setRegulatorySources] = useState([]);
+  const [regulatorySourcesLoading, setRegulatorySourcesLoading] = useState(true);
+  const [regulatorySourcesError, setRegulatorySourcesError] = useState('');
 
-  const DEFAULT_REGULATORY_SOURCES = [
-    {
-      id: 'SRC-001',
-      title: 'FCA Handbook - SYSC 6.1 & 6.3 Financial Crime Systems',
-      applicability: 'Applicable to UK-authorised retail and investment firms',
-      authority: 'FCA',
-      jurisdiction: 'United Kingdom',
-      publication: '15 Oct 2026',
-      version: 'Release 126',
-      topic: 'Financial Crime / Anti-Money Laundering',
-      officialUrl: 'https://www.handbook.fca.org.uk/handbook/SYSC/6/',
-      documentName: 'fca-sysc-6-handbook.pdf',
-      status: 'Approved',
-      reviewer: 'Eleanor Vance',
-      statusBadgeClass: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80',
-      statusDotClass: 'bg-emerald-400',
-      lastUpdated: '15 Oct 2026',
-    },
-    {
-      id: 'SRC-002',
-      title: 'EU Funds Transfer Regulation (EU 2023/1113 Travel Rule)',
-      applicability: 'Payment service providers and crypto-asset service providers in EU',
-      authority: 'EBA / European Commission',
-      jurisdiction: 'European Union',
-      publication: '09 Jun 2026',
-      version: 'Regulation 2023/1113',
-      topic: 'Payment Transparency & AML',
-      officialUrl: 'https://eur-lex.europa.eu/eli/reg/2023/1113/oj',
-      documentName: 'eu-travel-rule-2023-1113.pdf',
-      status: 'Approved',
-      reviewer: 'Marcus Reid',
-      statusBadgeClass: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80',
-      statusDotClass: 'bg-emerald-400',
-      lastUpdated: '22 Oct 2026',
-    },
-    {
-      id: 'SRC-003',
-      title: 'JMLSG Guidance Part I Chapter 5 - Customer Due Diligence',
-      applicability: 'All UK financial sector firms conducting ongoing monitoring',
-      authority: 'JMLSG',
-      jurisdiction: 'United Kingdom',
-      publication: '01 Nov 2026',
-      version: '2026 Revision',
-      topic: 'CDD & Risk Assessment',
-      officialUrl: 'https://www.jmlsg.org.uk/guidance/current-guidance/',
-      documentName: 'jmlsg-part-1-cdd.pdf',
-      status: 'Pending Validation',
-      reviewer: 'Unassigned',
-      statusBadgeClass: 'bg-[#281d11] text-amber-400 border-amber-800/50',
-      statusDotClass: 'bg-amber-400',
-      lastUpdated: '01 Nov 2026',
-    },
-  ];
+  const mapRegulatorySourceItem = useCallback((s) => {
+    const rawStatus = String(s.validation_status || s.status || 'PENDING').toUpperCase();
+    let displayStatus = 'Pending Validation';
+    let badge = 'bg-[#281d11] text-amber-400 border-amber-800/50';
+    let dot = 'bg-amber-400';
 
-  const [regulatorySources, setRegulatorySources] = useState(() => {
+    if (rawStatus === 'APPROVED' || rawStatus === 'VALIDATED') {
+      displayStatus = 'Approved';
+      badge = 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80';
+      dot = 'bg-emerald-400';
+    } else if (rawStatus === 'REJECTED') {
+      displayStatus = 'Rejected';
+      badge = 'bg-rose-950/60 text-rose-400 border-rose-800/80';
+      dot = 'bg-rose-400';
+    } else if (rawStatus === 'CHANGES_REQUESTED' || rawStatus === 'REVIEW_DUE') {
+      displayStatus = 'Changes Requested';
+      badge = 'bg-blue-950/60 text-blue-400 border-blue-800/80';
+      dot = 'bg-blue-400';
+    }
+
+    const updatedRaw = s.updated_at || s.validated_at || s.created_at;
+    return {
+      id: s.id,
+      sourceCode: s.source_code || (s.id ? `SRC-${s.id}` : 'SRC'),
+      title: s.source_title || s.title || 'Untitled Regulatory Source',
+      applicability: s.applicability_notes || s.applicability_rationale || s.relevance || 'Human-reviewed applicability notes',
+      authority: s.issuing_authority || s.authority || '—',
+      jurisdiction: s.jurisdiction || 'Cross-Jurisdictional',
+      publication: s.publication_date || '—',
+      version: s.version_label || s.version || 'Version 1.0',
+      topic: s.topic || 'General Compliance',
+      officialUrl: s.source_url || s.official_url || '',
+      documentName: s.document_name || '',
+      hasStoredDocument: Boolean(s.has_stored_document),
+      rawStatus,
+      status: displayStatus,
+      reviewer: s.validated_by_name || s.reviewer || (s.validated_by ? `Admin #${s.validated_by}` : 'Unassigned'),
+      statusBadgeClass: badge,
+      statusDotClass: dot,
+      lastUpdated: updatedRaw
+        ? new Date(updatedRaw).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+        : '—',
+    };
+  }, []);
+
+  const fetchAdminRegulatorySources = useCallback(async () => {
+    setRegulatorySourcesLoading(true);
+    setRegulatorySourcesError('');
     try {
-      const raw = localStorage.getItem('finreg_regulatory_sources');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      const data = await getRegulatorySources();
+      const mapped = (Array.isArray(data) ? data : []).map(mapRegulatorySourceItem);
+      setRegulatorySources(mapped);
+    } catch (err) {
+      setRegulatorySourcesError(err?.message || 'Unable to load regulatory sources from backend.');
+    } finally {
+      setRegulatorySourcesLoading(false);
+    }
+  }, [mapRegulatorySourceItem]);
+
+  useEffect(() => {
+    fetchAdminRegulatorySources();
+  }, [fetchAdminRegulatorySources]);
+
+  const handleUpdateSourceStatus = async (sourceId, newStatus) => {
+    try {
+      if (newStatus === 'Approved') {
+        await approveRegulatorySource(sourceId);
+      } else if (newStatus === 'Rejected') {
+        await rejectRegulatorySource(sourceId);
+      } else if (newStatus === 'Changes Requested') {
+        await requestRegulatorySourceChanges(sourceId);
+      } else {
+        throw new Error(`Unsupported source transition: ${newStatus}`);
       }
-    } catch (_) {}
-    return DEFAULT_REGULATORY_SOURCES;
-  });
-
-  const handleUpdateSourceStatus = (sourceId, newStatus) => {
-    let affectedTitle = sourceId;
-    setRegulatorySources((prev) => {
-      const updated = prev.map((s) => {
-        if (s.id !== sourceId) return s;
-        affectedTitle = s.title || sourceId;
-        let badge = 'bg-[#281d11] text-amber-400 border-amber-800/50';
-        let dot = 'bg-amber-400';
-        if (newStatus === 'Approved') {
-          badge = 'bg-emerald-950/60 text-emerald-400 border-emerald-800/80';
-          dot = 'bg-emerald-400';
-        } else if (newStatus === 'Rejected') {
-          badge = 'bg-rose-950/60 text-rose-400 border-rose-800/80';
-          dot = 'bg-rose-400';
-        } else if (newStatus === 'Review Due') {
-          badge = 'bg-blue-950/60 text-blue-400 border-blue-800/80';
-          dot = 'bg-blue-400';
-        }
-        return {
-          ...s,
-          status: newStatus,
-          statusBadgeClass: badge,
-          statusDotClass: dot,
-          lastUpdated: 'Today',
-        };
-      });
-      try {
-        localStorage.setItem('finreg_regulatory_sources', JSON.stringify(updated));
-      } catch (_) {}
-      return updated;
-    });
-
-    // Record immutable audit event for regulatory governance (REG-03)
-    recordAdminAuditLog({
-      action: `Regulatory Source ${newStatus}`,
-      event_type: 'Regulatory Governance',
-      eventCategory: 'Regulatory Governance',
-      user: adminEmail || 'admin@finregtech.io',
-      actor_email: adminEmail || 'admin@finregtech.io',
-      affectedResource: `Source: ${sourceId} (${affectedTitle})`,
-      description: `Regulatory source ${sourceId} marked as ${newStatus} by platform administrator.`,
-      status: 'SUCCESS',
-      result: 'Success',
-      relevantDetails: `Validation status transitioned to ${newStatus} for "${affectedTitle}".`,
-    });
-    fetchAdminAuditLogsData();
-
-    showToast(`Source updated to ${newStatus}`);
+      await fetchAdminRegulatorySources();
+      fetchAdminAuditLogsData();
+      showToast(`Source updated to ${newStatus}`);
+    } catch (err) {
+      showToast(err?.message || `Failed to update source to ${newStatus}`);
+    }
   };
 
   // Platform Telemetry services initialized to empty array (ready for live backend infrastructure monitoring)
   const [platformServices, setPlatformServices] = useState([]);
 
-  const handleAddSource = (e) => {
+  const handleAddSource = async (e) => {
     e?.preventDefault();
     if (!newSourceForm.title.trim()) {
       showToast('Please enter a source or document title');
       return;
     }
 
-    const newSource = {
-      id: `SRC-${Date.now()}`,
-      title: newSourceForm.title.trim(),
-      applicability: newSourceForm.applicability.trim() || 'Human-reviewed applicability notes',
-      authority: newSourceForm.authority.trim() || 'FCA',
-      jurisdiction: newSourceForm.jurisdiction.trim() || 'United Kingdom',
-      publication: newSourceForm.publicationDate.trim() || 'Today',
-      version: newSourceForm.version.trim() || 'Version 1.0',
-      topic: newSourceForm.topic.trim() || 'General Compliance',
-      officialUrl: newSourceForm.officialUrl.trim() || 'https://www.handbook.fca.org.uk/',
-      documentName: newSourceForm.documentName.trim() || 'regulatory-source.pdf',
-      status: 'Pending Validation',
-      reviewer: 'Unassigned',
-      statusBadgeClass: 'bg-[#281d11] text-amber-400 border-amber-800/50',
-      statusDotClass: 'bg-amber-400',
-      lastUpdated: 'Today',
-    };
+    // Format publication date as ISO YYYY-MM-DD expected by FastAPI RegulatorySourceCreate
+    const rawDate = newSourceForm.publicationDate.trim();
+    let isoDate = new Date().toISOString().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      isoDate = rawDate;
+    } else {
+      const dmy = rawDate.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+      if (dmy) {
+        isoDate = `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+      }
+    }
 
-    setRegulatorySources((prev) => {
-      const updated = [newSource, ...prev];
-      try {
-        localStorage.setItem('finreg_regulatory_sources', JSON.stringify(updated));
-      } catch (_) {}
-      return updated;
-    });
+    setIsAddingSource(true);
+    try {
+      const created = await createRegulatorySource({
+        source_title: newSourceForm.title.trim(),
+        issuing_authority: newSourceForm.authority.trim() || 'FCA',
+        jurisdiction: newSourceForm.jurisdiction.trim() || 'United Kingdom',
+        publication_date: isoDate,
+        version_label: newSourceForm.version.trim() || 'Version 1.0',
+        validation_status: 'PENDING',
+        topic: newSourceForm.topic.trim() || 'General Compliance',
+        relevance: 'High',
+        applicability_rationale: newSourceForm.applicability.trim() || 'Human-reviewed applicability notes',
+        source_url: newSourceForm.officialUrl.trim() || undefined,
+        document_name: newSourceForm.documentName.trim() || newSourcePdfFile?.name || undefined,
+        applicability_notes: newSourceForm.applicability.trim() || 'Human-reviewed applicability notes',
+      });
 
-    setIsAddSourceModalOpen(false);
-    setNewSourceForm({
-      title: '',
-      authority: '',
-      jurisdiction: '',
-      publicationDate: '',
-      version: '',
-      topic: '',
-      applicability: '',
-      officialUrl: '',
-      documentName: '',
-    });
-    showToast('Regulatory source added as Pending Validation');
+      if (newSourcePdfFile && created?.id) {
+        await uploadRegulatorySourceDocument(created.id, newSourcePdfFile);
+      }
+
+      await fetchAdminRegulatorySources();
+      fetchAdminAuditLogsData();
+
+      setIsAddSourceModalOpen(false);
+      setNewSourcePdfFile(null);
+      setNewSourceForm({
+        title: '',
+        authority: '',
+        jurisdiction: '',
+        publicationDate: '',
+        version: '',
+        topic: '',
+        applicability: '',
+        officialUrl: '',
+        documentName: '',
+      });
+      showToast('Regulatory source saved as Pending Validation');
+    } catch (err) {
+      showToast(err?.message || 'Failed to add regulatory source');
+    } finally {
+      setIsAddingSource(false);
+    }
   };
 
   // Audit Logs state (DEF-31)
@@ -1985,15 +1981,39 @@ export default function AdminDashboardView({
                     Manage source metadata and validation workflows without representing unverified information as officially validated.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIsAddSourceModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f59e0b] hover:bg-amber-400 text-black font-semibold text-xs sm:text-sm transition-colors cursor-pointer shadow-sm self-start sm:self-auto shrink-0"
-                >
-                  <Plus className="w-4 h-4 stroke-[2.5]" />
-                  <span>Add Source</span>
-                </button>
+                <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                  <button
+                    type="button"
+                    onClick={fetchAdminRegulatorySources}
+                    disabled={regulatorySourcesLoading}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${regulatorySourcesLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddSourceModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f59e0b] hover:bg-amber-400 text-black font-semibold text-xs sm:text-sm transition-colors cursor-pointer shadow-sm"
+                  >
+                    <Plus className="w-4 h-4 stroke-[2.5]" />
+                    <span>Add Source</span>
+                  </button>
+                </div>
               </div>
+
+              {regulatorySourcesError && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-300">
+                  <span className="font-semibold">{regulatorySourcesError}</span>
+                  <button
+                    type="button"
+                    onClick={fetchAdminRegulatorySources}
+                    className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* Horizontally scrollable sources table matching Image 1 & 2 */}
               <div className="rounded-xl border border-slate-800/80 bg-[#111317] overflow-hidden shadow-lg">
@@ -2027,22 +2047,28 @@ export default function AdminDashboardView({
                             <p className="text-[11px] text-slate-400 font-mono mt-0.5 whitespace-nowrap">
                               {src.applicability}
                             </p>
-                            {src.documentName && (
+                            {(src.documentName || src.hasStoredDocument) && (
                               <button
                                 type="button"
-                                onClick={(e) => {
+                                onClick={async (e) => {
                                   e.stopPropagation();
-                                  if (src.officialUrl) {
+                                  if (src.hasStoredDocument) {
+                                    try {
+                                      await openRegulatorySourceDocument(src.id, false, src.documentName || 'regulatory-source.pdf');
+                                    } catch (err) {
+                                      showToast(err?.message || 'Unable to open stored document');
+                                    }
+                                  } else if (src.officialUrl) {
                                     window.open(src.officialUrl, '_blank', 'noopener,noreferrer');
                                   } else {
                                     setInspectingSource(src);
                                   }
                                 }}
                                 className="text-[10px] text-amber-400 hover:text-amber-300 font-mono mt-0.5 flex items-center gap-1 cursor-pointer transition-colors"
-                                title="Click to open official rulebook document"
+                                title={src.hasStoredDocument ? 'Open stored PDF document' : 'Open official rulebook link'}
                               >
                                 <span>📄</span>
-                                <span className="underline underline-offset-2">{src.documentName}</span>
+                                <span className="underline underline-offset-2">{src.documentName || 'source-document.pdf'}</span>
                               </button>
                             )}
                           </td>
@@ -2087,6 +2113,16 @@ export default function AdminDashboardView({
                                   className="text-emerald-400 hover:text-emerald-300 font-semibold text-xs px-2 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-800/60 cursor-pointer"
                                 >
                                   Approve
+                                </button>
+                              )}
+                              {src.status !== 'Changes Requested' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateSourceStatus(src.id, 'Changes Requested')}
+                                  title="Request changes on source"
+                                  className="text-blue-400 hover:text-blue-300 font-semibold text-xs px-2 py-1 rounded bg-blue-950/40 hover:bg-blue-900/50 border border-blue-800/60 cursor-pointer"
+                                >
+                                  Request Changes
                                 </button>
                               )}
                               {src.status !== 'Rejected' && (
@@ -2832,6 +2868,25 @@ export default function AdminDashboardView({
                 </div>
               </div>
 
+              {/* Optional PDF Attachment */}
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Upload Source PDF (Optional)
+                </label>
+                <input
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] || null;
+                    setNewSourcePdfFile(file);
+                    if (file && !newSourceForm.documentName.trim()) {
+                      setNewSourceForm((prev) => ({ ...prev, documentName: file.name }));
+                    }
+                  }}
+                  className="w-full bg-[#111216] border border-slate-700/80 rounded-md px-3 py-2 text-xs text-slate-300 file:mr-3 file:py-1 file:px-2.5 file:rounded file:border-0 file:bg-amber-500/20 file:text-amber-300 file:text-xs file:font-semibold hover:file:bg-amber-500/30"
+                />
+              </div>
+
               {/* Modal Actions */}
               <div className="flex items-center justify-end gap-3 pt-3">
                 <button
@@ -2843,9 +2898,10 @@ export default function AdminDashboardView({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-md text-xs sm:text-sm font-semibold text-black bg-[#f59e0b] hover:bg-amber-400 transition-colors cursor-pointer shadow-sm"
+                  disabled={isAddingSource}
+                  className="px-4 py-2 rounded-md text-xs sm:text-sm font-semibold text-black bg-[#f59e0b] hover:bg-amber-400 transition-colors cursor-pointer shadow-sm disabled:opacity-50"
                 >
-                  Add as Pending Validation
+                  {isAddingSource ? 'Saving...' : 'Add as Pending Validation'}
                 </button>
               </div>
             </form>
@@ -3185,26 +3241,36 @@ export default function AdminDashboardView({
               </div>
             )}
 
-            {inspectingSource.documentName && (
+            {(inspectingSource.documentName || inspectingSource.hasStoredDocument) && (
               <div className="border-t border-slate-800/80 pt-3 flex items-center justify-between">
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-slate-500 block text-[11px] font-medium">Document Reference</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
-                      Rulebook Attachment
+                      {inspectingSource.hasStoredDocument ? 'Stored PDF Attachment' : 'Rulebook Attachment'}
                     </span>
                   </div>
                   <span className="text-xs text-slate-200 font-mono block mt-1">
-                    📄 {inspectingSource.documentName}
+                    📄 {inspectingSource.documentName || 'source-document.pdf'}
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (inspectingSource.officialUrl) {
+                  onClick={async () => {
+                    if (inspectingSource.hasStoredDocument) {
+                      try {
+                        await openRegulatorySourceDocument(
+                          inspectingSource.id,
+                          false,
+                          inspectingSource.documentName || 'regulatory-source.pdf'
+                        );
+                      } catch (err) {
+                        showToast(err?.message || 'Unable to open stored document');
+                      }
+                    } else if (inspectingSource.officialUrl) {
                       window.open(inspectingSource.officialUrl, '_blank', 'noopener,noreferrer');
                     } else {
-                      showToast(`Opening document ${inspectingSource.documentName}`);
+                      showToast(`No stored PDF or external URL attached for ${inspectingSource.documentName || inspectingSource.title}`);
                     }
                   }}
                   className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-colors cursor-pointer flex items-center gap-1.5"
@@ -3215,8 +3281,8 @@ export default function AdminDashboardView({
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-3 pt-4 border-t border-slate-800/80">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-800/80">
+              <div className="flex flex-wrap items-center gap-2">
                 {inspectingSource.status !== 'Approved' && (
                   <button
                     type="button"
@@ -3227,6 +3293,18 @@ export default function AdminDashboardView({
                     className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors cursor-pointer"
                   >
                     Approve Source
+                  </button>
+                )}
+                {inspectingSource.status !== 'Changes Requested' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleUpdateSourceStatus(inspectingSource.id, 'Changes Requested');
+                      setInspectingSource(null);
+                    }}
+                    className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors cursor-pointer"
+                  >
+                    Request Changes
                   </button>
                 )}
                 {inspectingSource.status !== 'Rejected' && (
