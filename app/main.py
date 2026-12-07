@@ -138,9 +138,18 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled server error: %s", str(exc))
+    headers = {}
+    origin = request.headers.get("origin")
+    if origin and ("*" in settings.CORS_ORIGINS or origin in settings.CORS_ORIGINS):
+        headers = {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"detail": "An internal server error occurred. Please contact support."},
+        headers=headers,
     )
 
 # Root landing endpoint / service index (resolves 404 on http://127.0.0.1:8000)

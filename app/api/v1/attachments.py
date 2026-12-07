@@ -2,8 +2,9 @@ import os
 from types import SimpleNamespace
 import uuid
 from typing import List, Union
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.core.pdf_utils import MAX_FILE_SIZE_BYTES, compute_file_sha256, save_validated_pdf_to_temp, validate_pdf_structure
@@ -233,13 +234,22 @@ def list_attachments(
     db: Session = Depends(get_db)
 ):
     pid = membership.project_id
-    records = (
-        db.query(ProjectAttachment)
-        .filter(ProjectAttachment.project_id == pid)
-        .order_by(ProjectAttachment.created_at.desc())
-        .all()
-    )
-    lifecycle_map = derive_attachment_lifecycle_map(db, pid)
+    try:
+        records = (
+            db.query(ProjectAttachment)
+            .filter(ProjectAttachment.project_id == pid)
+            .order_by(ProjectAttachment.created_at.desc())
+            .all()
+        )
+        lifecycle_map = derive_attachment_lifecycle_map(db, pid)
+    except (ProgrammingError, OperationalError) as exc:
+        db.rollback()
+        if "project_attachments" in str(exc).lower():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Project attachments storage is unavailable because database migration 002_create_project_attachments has not been applied.",
+            )
+        raise
     results: List[AttachmentResponse] = []
     for r in records:
         vis = derive_attachment_visibility(r)

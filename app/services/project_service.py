@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, inspect
 from app.core.exceptions import ConflictError, NotFoundError, ForbiddenError
 from app.models.identity import User
 from app.models.project import Project, ProjectProfile, ProjectMember
@@ -577,9 +577,14 @@ def delete_project(db: Session, project_id: Union[int, str], actor: User) -> dic
         db.query(RegulatoryRequirement).filter(RegulatoryRequirement.project_id == pid).delete(synchronize_session=False)
         db.query(AdvisorInvitation).filter(AdvisorInvitation.project_id == pid).delete(synchronize_session=False)
 
-        attachments = db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).all()
-        storage_paths = [getattr(att, "storage_path", None) for att in attachments]
-        db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).delete(synchronize_session=False)
+        bind = db.get_bind()
+        schema_name = "project_management" if bind.dialect.name == "postgresql" else None
+        if inspect(bind).has_table("project_attachments", schema=schema_name):
+            attachments = db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).all()
+            storage_paths = [getattr(att, "storage_path", None) for att in attachments]
+            db.query(ProjectAttachment).filter(ProjectAttachment.project_id == pid).delete(synchronize_session=False)
+        else:
+            storage_paths = []
 
         db.query(ProjectMember).filter(ProjectMember.project_id == pid).delete(synchronize_session=False)
         db.query(ProjectProfile).filter(ProjectProfile.project_id == pid).delete(synchronize_session=False)

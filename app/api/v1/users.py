@@ -1,7 +1,9 @@
-from typing import List
-from fastapi import APIRouter, Depends, status
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Body, Depends, status
 from sqlalchemy.orm import Session
 from app.db.session import get_db
+from app.models.audit import AuditEvent
 from app.models.identity import User
 from app.models.project import ProjectMember
 from app.schemas.user import CurrentUserContext, UserMembershipContext, UserUpdateRequest
@@ -120,11 +122,39 @@ def get_user_notifications(
     db: Session = Depends(get_db)
 ):
     from app.models.advisor import AdvisorInvitation
-    from app.models.audit import AuditEvent
     from app.models.project import Project, ProjectMember
 
     notifications = []
     project_cache = {}
+
+    def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    read_markers = db.query(AuditEvent).filter(
+        AuditEvent.actor_user_id == current_user.user_id,
+        AuditEvent.entity_type == "NotificationRead",
+    ).order_by(AuditEvent.created_at.desc(), AuditEvent.audit_event_id.desc()).all()
+
+    read_ids = set()
+    read_all_before: Optional[datetime] = None
+    for marker in read_markers:
+        if marker.event_type == "NOTIFICATION_READ_ALL" and read_all_before is None:
+            read_all_before = _as_utc(marker.created_at)
+        elif marker.event_type == "NOTIFICATION_MARKED_READ" and isinstance(marker.new_values, dict):
+            nid_val = marker.new_values.get("notification_id")
+            if nid_val:
+                read_ids.add(str(nid_val))
+
+    def _is_notification_read(nid: str, created_dt: Optional[datetime], default_read: bool = False) -> bool:
+        if default_read or nid in read_ids:
+            return True
+        if read_all_before is not None and created_dt is not None:
+            norm_created = _as_utc(created_dt)
+            if norm_created is not None and norm_created <= read_all_before:
+                return True
+        return False
 
     def _get_proj(pid):
         if pid not in project_cache:
@@ -140,8 +170,9 @@ def get_user_notifications(
         proj = _get_proj(inv.project_id)
         proj_name = proj.project_name if proj else f"Project {inv.project_id}"
         proj_code = proj.project_code if proj else f"PRJ-{inv.project_id}"
+        nid = f"inv-{inv.invitation_id}"
         notifications.append({
-            "id": f"inv-{inv.invitation_id}",
+            "id": nid,
             "invitation_id": inv.invitation_id,
             "type": "INVITATION",
             "title": f"Advisory Invitation: {proj_name}",
@@ -152,7 +183,7 @@ def get_user_notifications(
             "status": inv.invitation_status,
             "project_id": inv.project_id,
             "created_at": inv.created_at.isoformat() if inv.created_at else None,
-            "is_read": inv.invitation_status != "PENDING"
+            "is_read": _is_notification_read(nid, inv.created_at, inv.invitation_status != "PENDING")
         })
 
     # 2. Recent audit events for projects the user belongs to
@@ -169,16 +200,88 @@ def get_user_notifications(
 
         for ev in recent_events:
             proj = _get_proj(ev.project_id) if ev.project_id else None
+            nid = f"evt-{ev.audit_event_id}"
             notifications.append({
-                "id": f"evt-{ev.audit_event_id}",
+                "id": nid,
                 "type": ev.event_type,
                 "title": ev.event_type.replace("_", " ").title(),
                 "message": ev.event_description,
                 "project_id": ev.project_id,
                 "project_code": proj.project_code if proj else None,
                 "created_at": ev.created_at.isoformat() if ev.created_at else None,
-                "is_read": False
+                "is_read": _is_notification_read(nid, ev.created_at, False)
             })
 
     return notifications
+
+
+@router.put(
+    "/me/notifications",
+    status_code=status.HTTP_200_OK,
+    summary="Update Notification Preferences",
+    description="Persists notification delivery preferences for the authenticated user."
+)
+def update_user_notification_preferences(
+    preferences: Dict[str, Any] = Body(default_factory=dict),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ev = AuditEvent(
+        project_id=None,
+        actor_user_id=current_user.user_id,
+        event_type="NOTIFICATION_PREFERENCES_UPDATED",
+        entity_type="NotificationPreferences",
+        new_values=preferences if isinstance(preferences, dict) else {},
+        event_description="Updated notification preferences.",
+    )
+    db.add(ev)
+    db.commit()
+    return {"success": True, **(preferences if isinstance(preferences, dict) else {})}
+
+
+@router.patch(
+    "/me/notifications/{notificationId}/read",
+    status_code=status.HTTP_200_OK,
+    summary="Mark Notification Read",
+    description="Marks a single notification item as read for the current user."
+)
+def mark_user_notification_read(
+    notificationId: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ev = AuditEvent(
+        project_id=None,
+        actor_user_id=current_user.user_id,
+        event_type="NOTIFICATION_MARKED_READ",
+        entity_type="NotificationRead",
+        new_values={"notification_id": notificationId},
+        event_description=f"Marked notification {notificationId} as read.",
+    )
+    db.add(ev)
+    db.commit()
+    return {"status": "read", "notification_id": notificationId, "is_read": True}
+
+
+@router.post(
+    "/me/notifications/read-all",
+    status_code=status.HTTP_200_OK,
+    summary="Mark All Notifications Read",
+    description="Marks all visible notifications as read for the current user."
+)
+def mark_all_user_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ev = AuditEvent(
+        project_id=None,
+        actor_user_id=current_user.user_id,
+        event_type="NOTIFICATION_READ_ALL",
+        entity_type="NotificationRead",
+        new_values={"marked_all": True},
+        event_description="Marked all notifications as read.",
+    )
+    db.add(ev)
+    db.commit()
+    return {"status": "read_all", "is_read": True}
 
