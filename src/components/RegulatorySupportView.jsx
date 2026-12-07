@@ -1,6 +1,165 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, ShieldCheck, Check, ArrowLeft, ArrowRight, ExternalLink, FileText, AlertCircle } from 'lucide-react';
-import { getRegulatoryRequirements, openRegulatorySourceDocument } from '../services/regulatoryService';
+import { Search, ShieldCheck, Check, ArrowLeft, ArrowRight, ExternalLink, FileText, Download, AlertTriangle, AlertCircle } from 'lucide-react';
+import { getRegulatoryRequirements, downloadRegulatorySourceDocument } from '../services/regulatoryService';
+import { classifyApiError, formatApiErrorMessage } from '../services/api';
+
+const JURISDICTION_ALIASES = {
+  'united kingdom': ['uk', 'united kingdom', 'gb', 'great britain'],
+  'european union': ['eu', 'european union'],
+  'global / international': ['global', 'international', 'global / international'],
+};
+
+export function matchesJurisdictionFilter(filterValue, rawJurisdiction) {
+  if (!filterValue || filterValue === 'All jurisdictions') return true;
+  const target = String(filterValue).trim().toLowerCase();
+  const actual = String(rawJurisdiction || '').trim().toLowerCase();
+  if (!actual) return false;
+  if (actual === target) return true;
+
+  const aliases = JURISDICTION_ALIASES[target] || [target];
+  const tokens = actual
+    .replace(/[/|&()]/g, ',')
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  return aliases.some((alias) => tokens.includes(alias) || actual.includes(alias));
+}
+
+export function RegulatorySourceModal({
+  isOpen,
+  requirement,
+  onClose,
+  isDownloading = false,
+  downloadError = null,
+  onDownloadProtected,
+}) {
+  if (!isOpen || !requirement) return null;
+  const externalUrl = [requirement.sourceUrl, requirement.officialSource].find(
+    (u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim())
+  );
+  const hasProtectedDoc = Boolean(
+    requirement.hasStoredDocument || requirement.documentDownloadUrl
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs animate-fadeIn"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl rounded-2xl border border-slate-800 bg-[#161619] shadow-2xl overflow-hidden text-left animate-scaleIn"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-6 sm:px-8 py-5 border-b border-slate-800/90 flex items-center justify-between">
+          <h3 className="text-xl font-bold text-slate-100">
+            Source Document
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-xs sm:text-sm font-semibold text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+
+        <div className="px-6 sm:px-8 py-6 space-y-6">
+          <div>
+            <div className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
+              {requirement.source || 'Curated Regulatory Source'}
+            </div>
+            <h4 className="text-2xl font-bold text-slate-100 mt-2">
+              {requirement.reference || 'Regulatory Reference'}
+            </h4>
+            <p className="text-xs sm:text-sm text-slate-400 mt-3.5 leading-relaxed font-normal">
+              Official source maintained by {requirement.authority || 'Supervisory Authority'}. This prototype record links the interpreted requirement to its authoritative document and section.
+            </p>
+          </div>
+
+          <div className="border-b border-slate-800/80 pb-4">
+            <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
+              VERSION
+            </div>
+            <div className="text-sm font-bold text-slate-200 mt-1">
+              {requirement.dateVersion || 'Active Release'}
+            </div>
+          </div>
+
+          <div className="border-b border-slate-800/80 pb-4">
+            <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
+              JURISDICTION
+            </div>
+            <div className="text-sm font-semibold text-slate-200 mt-1">
+              {requirement.jurisdiction || 'Cross-Jurisdictional'}
+            </div>
+          </div>
+
+          <div className="pb-2">
+            <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
+              TRACEABILITY STATUS
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-bold border border-emerald-800/80 bg-emerald-950/60 text-emerald-400 uppercase tracking-wider">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                <span>SOURCE LINKED</span>
+              </span>
+              {requirement.documentName && (
+                <span className="text-xs font-mono text-slate-300 bg-slate-800/70 px-2.5 py-1 rounded-lg border border-slate-700/80">
+                  {requirement.documentName}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {downloadError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-800/80 bg-rose-950/40 p-3 text-xs text-rose-200 flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-rose-300">{downloadError.title}</p>
+                <p className="mt-0.5 text-rose-200/90">{downloadError.message}</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="px-6 sm:px-8 pb-7 pt-2 flex flex-wrap items-center justify-end gap-2.5">
+          {hasProtectedDoc && (
+            <button
+              type="button"
+              disabled={isDownloading}
+              onClick={() => onDownloadProtected?.(requirement)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-100 border border-slate-700 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4 text-amber-400" />
+              <span>{isDownloading ? 'Downloading PDF...' : 'Download Protected PDF'}</span>
+            </button>
+          )}
+          {externalUrl && (
+            <a
+              href={externalUrl.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold text-xs sm:text-sm transition-colors"
+            >
+              <ExternalLink className="w-4 h-4 text-emerald-400" />
+              <span>Open Official Source</span>
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-7 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-all cursor-pointer"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function RegulatorySupportView({ isDarkMode, initialRequirementId, onNavigateTab }) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -14,6 +173,8 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
   const [toastMsg, setToastMsg] = useState(null);
   const [selectedRequirement, setSelectedRequirement] = useState(null);
   const [isSourceModalOpen, setIsSourceModalOpen] = useState(false);
+  const [isDownloadingSourceDoc, setIsDownloadingSourceDoc] = useState(false);
+  const [sourceDownloadError, setSourceDownloadError] = useState(null);
 
   // Live Regulatory Requirements from backend
   const [requirementsList, setRequirementsList] = useState([]);
@@ -63,7 +224,7 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
         setRequirementsList([]);
       }
     } catch (err) {
-      setRequirementsError(err?.message || 'Unable to load regulatory requirements from backend.');
+      setRequirementsError(formatApiErrorMessage(err, 'regulatory requirements'));
       setRequirementsList([]);
     } finally {
       setRequirementsLoading(false);
@@ -90,21 +251,7 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
       req.source.toLowerCase().includes(searchQuery.toLowerCase()) ||
       req.reference.toLowerCase().includes(searchQuery.toLowerCase());
 
-    const matchesJurisdiction = (() => {
-      if (jurisdictionFilter === 'All jurisdictions') return true;
-      const reqJur = (req.jurisdiction || '').toLowerCase();
-      const targetJur = jurisdictionFilter.toLowerCase();
-      if (targetJur === 'european union') {
-        return reqJur.includes('european union') || reqJur === 'eu' || reqJur.startsWith('eu ') || reqJur.includes('(eu');
-      }
-      if (targetJur === 'united kingdom') {
-        return reqJur.includes('united kingdom') || reqJur === 'uk' || reqJur.startsWith('uk ');
-      }
-      if (targetJur.includes('global')) {
-        return reqJur.includes('global') || reqJur.includes('international');
-      }
-      return reqJur === targetJur;
-    })();
+    const matchesJurisdiction = matchesJurisdictionFilter(jurisdictionFilter, req.jurisdiction);
 
     const matchesAuthority =
       authorityFilter === 'All authorities' || req.authority === authorityFilter;
@@ -283,13 +430,13 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
                     type="button"
                     onClick={async () => {
                       try {
-                        await openRegulatorySourceDocument(
-                          selectedRequirement.sourceId,
-                          false,
-                          selectedRequirement.documentName
+                        await downloadRegulatorySourceDocument(
+                          selectedRequirement,
+                          selectedRequirement.documentName || 'regulatory-source.pdf',
+                          { openInNewTab: true }
                         );
                       } catch (err) {
-                        setToastMsg(err?.message || 'Unable to open stored regulatory document.');
+                        setToastMsg(formatApiErrorMessage(err, 'regulatory document open'));
                       }
                     }}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 cursor-pointer"
@@ -388,125 +535,27 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
           </div>
         </div>
 
-        {/* Source Document Modal matching uploaded image media_1791736519874_38775e2b.png */}
-        {isSourceModalOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs animate-fadeIn"
-            onClick={() => setIsSourceModalOpen(false)}
-          >
-            <div
-              className="w-full max-w-xl rounded-2xl border border-slate-800 bg-[#161619] shadow-2xl overflow-hidden text-left animate-scaleIn"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Modal Header */}
-              <div className="px-6 sm:px-8 py-5 border-b border-slate-800/90 flex items-center justify-between">
-                <h3 className="text-xl font-bold text-slate-100">
-                  Source Document
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setIsSourceModalOpen(false)}
-                  className="text-xs sm:text-sm font-semibold text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-                >
-                  Close
-                </button>
-              </div>
-
-              {/* Modal Body */}
-              <div className="px-6 sm:px-8 py-6 space-y-6">
-                {/* Source Document Eyebrow, Section Title & Description */}
-                <div>
-                  <div className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
-                    {selectedRequirement.source || 'FCA Handbook'}
-                  </div>
-                  <h4 className="text-2xl font-bold text-slate-100 mt-2">
-                    {selectedRequirement.reference || 'SYSC 6.3.8'}
-                  </h4>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-3.5 leading-relaxed font-normal">
-                    Official source maintained by {selectedRequirement.authority || 'FCA'}. This prototype record links the interpreted requirement to its authoritative document and section.
-                  </p>
-                </div>
-
-                {/* VERSION */}
-                <div className="border-b border-slate-800/80 pb-4">
-                  <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
-                    VERSION
-                  </div>
-                  <div className="text-sm font-bold text-slate-200 mt-1">
-                    {selectedRequirement.dateVersion || 'Release 126 · Sep 2026'}
-                  </div>
-                </div>
-
-                {/* JURISDICTION */}
-                <div className="border-b border-slate-800/80 pb-4">
-                  <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
-                    JURISDICTION
-                  </div>
-                  <div className="text-sm font-semibold text-slate-200 mt-1">
-                    {selectedRequirement.jurisdiction || 'United Kingdom'}
-                  </div>
-                </div>
-
-                {/* TRACEABILITY STATUS */}
-                <div className="pb-2">
-                  <div className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase">
-                    TRACEABILITY STATUS
-                  </div>
-                  <div className="mt-2.5">
-                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-bold border border-emerald-800/80 bg-emerald-950/60 text-emerald-400 uppercase tracking-wider">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                      <span>SOURCE LINKED</span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Modal Footer with Source Actions & Done Button */}
-              <div className="px-6 sm:px-8 pb-7 pt-2 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  {selectedRequirement.sourceUrl && /^https?:\/\//i.test(selectedRequirement.sourceUrl) && (
-                    <a
-                      href={selectedRequirement.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-700 bg-slate-800/90 hover:bg-slate-700 text-slate-100 font-semibold text-xs transition-colors"
-                    >
-                      <span>Open Official URL</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  )}
-                  {selectedRequirement.hasStoredDocument && selectedRequirement.sourceId && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await openRegulatorySourceDocument(
-                            selectedRequirement.sourceId,
-                            true,
-                            selectedRequirement.documentName
-                          );
-                        } catch (err) {
-                          setToastMsg(err?.message || 'Unable to download source document.');
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-amber-700/70 bg-amber-950/50 hover:bg-amber-900/50 text-amber-300 font-semibold text-xs transition-colors cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>Download Stored PDF</span>
-                    </button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsSourceModalOpen(false)}
-                  className="px-7 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-all cursor-pointer"
-                >
-                  Done
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        <RegulatorySourceModal
+          isOpen={isSourceModalOpen}
+          requirement={selectedRequirement}
+          onClose={() => {
+            setIsSourceModalOpen(false);
+            setSourceDownloadError(null);
+          }}
+          isDownloading={isDownloadingSourceDoc}
+          downloadError={sourceDownloadError}
+          onDownloadProtected={async (req) => {
+            setIsDownloadingSourceDoc(true);
+            setSourceDownloadError(null);
+            try {
+              await downloadRegulatorySourceDocument(req, req?.documentName || 'regulatory-source.pdf');
+            } catch (err) {
+              setSourceDownloadError(classifyApiError(err, 'regulatory document download'));
+            } finally {
+              setIsDownloadingSourceDoc(false);
+            }
+          }}
+        />
       </div>
     );
   }

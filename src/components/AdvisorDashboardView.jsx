@@ -24,6 +24,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { logoutUser, getCurrentUser } from '../services/authService';
+import { formatApiErrorMessage } from '../services/api';
 import {
   submitProjectAdvice,
   getProjectAdvice,
@@ -70,6 +71,7 @@ export default function AdvisorDashboardView({
   const [inboxInvitations, setInboxInvitations] = useState([]);
   const [isLoadingInvitations, setIsLoadingInvitations] = useState(false);
   const [acceptingInviteId, setAcceptingInviteId] = useState(null);
+  const [advisorLoadError, setAdvisorLoadError] = useState(null);
 
   // Dynamic User Profile state (DEF-03)
   const [userProfile, setUserProfile] = useState(currentUser || null);
@@ -93,8 +95,10 @@ export default function AdvisorDashboardView({
       const email = userProfile?.email || currentUser?.email || '';
       const list = await getAdvisorInboxInvitations(email);
       setInboxInvitations(Array.isArray(list) ? list : []);
+      setAdvisorLoadError(null);
     } catch (err) {
       console.warn('[AdvisorDashboardView] Failed to load advisor invitations:', err);
+      setAdvisorLoadError(formatApiErrorMessage(err, 'Unable to load advisor invitations.'));
     } finally {
       setIsLoadingInvitations(false);
     }
@@ -130,7 +134,7 @@ export default function AdvisorDashboardView({
       }
     } catch (err) {
       console.error('Failed to accept invitation:', err);
-      showToast(`Failed to accept invitation: ${err.message || 'API error'}`);
+      showToast(`Failed to accept invitation: ${formatApiErrorMessage(err, 'API error')}`);
     } finally {
       setAcceptingInviteId(null);
     }
@@ -161,6 +165,7 @@ export default function AdvisorDashboardView({
 
   // Permitted Project Resources loaded from backend attachments (RESOURCE-01)
   const [projectAttachments, setProjectAttachments] = useState([]);
+  const [resourcesError, setResourcesError] = useState(null);
   const [openingResourceId, setOpeningResourceId] = useState(null);
 
   const showToast = (msg) => {
@@ -179,9 +184,10 @@ export default function AdvisorDashboardView({
     setIsLoadingProjects(true);
     try {
       const [liveProjects, liveInvitations] = await Promise.all([
-        getProjects().catch(() => []),
-        getAdvisorInboxInvitations().catch(() => []),
+        getProjects(),
+        getAdvisorInboxInvitations(),
       ]);
+      setAdvisorLoadError(null);
 
       const acceptedKeys = new Set();
       const pendingKeys = new Set();
@@ -304,6 +310,7 @@ export default function AdvisorDashboardView({
       setAssignedProjectsFullList(mapped);
     } catch (err) {
       console.warn('[AdvisorDashboardView] Failed to load assigned projects:', err);
+      setAdvisorLoadError(formatApiErrorMessage(err, 'Unable to load assigned projects or invitations.'));
       setAssignedProjectsFullList([]);
     } finally {
       setIsLoadingProjects(false);
@@ -355,16 +362,24 @@ export default function AdvisorDashboardView({
     const pid = activeProject?.id || activeProject?.project_id;
     if (!pid) {
       setProjectAttachments([]);
+      setResourcesError(null);
       return () => {
         isMounted = false;
       };
     }
+    setResourcesError(null);
     getProjectAttachments(pid)
       .then((list) => {
-        if (isMounted) setProjectAttachments(Array.isArray(list) ? list : []);
+        if (isMounted) {
+          setProjectAttachments(Array.isArray(list) ? list : []);
+          setResourcesError(null);
+        }
       })
-      .catch(() => {
-        if (isMounted) setProjectAttachments([]);
+      .catch((err) => {
+        if (isMounted) {
+          setProjectAttachments([]);
+          setResourcesError(formatApiErrorMessage(err, 'permitted project resources'));
+        }
       });
     return () => {
       isMounted = false;
@@ -386,7 +401,7 @@ export default function AdvisorDashboardView({
         await downloadProjectAttachment(pid, attId, doc?.original_filename || doc?.filename || 'document.pdf');
         showToast('Resource downloaded successfully.');
       } catch (dlErr) {
-        showToast(`Failed to open resource: ${dlErr.message || err.message || 'Server error'}`);
+        showToast(`Failed to open resource: ${formatApiErrorMessage(dlErr || err, 'Server error')}`);
       }
     } finally {
       setOpeningResourceId(null);
@@ -470,7 +485,8 @@ export default function AdvisorDashboardView({
         setClarificationRequests([]);
       }
     } catch (err) {
-      console.warn('[AdvisorDashboardView] Failed to load advice:', err.message);
+      console.warn('[AdvisorDashboardView] Failed to load advice:', err?.message);
+      setAdvisorLoadError(formatApiErrorMessage(err, 'Unable to load submitted project advice.'));
       setReviewsList([]);
       setClarificationRequests([]);
     }
@@ -491,7 +507,7 @@ export default function AdvisorDashboardView({
       await loadProjectAdviceList(clarif.project_id);
       await fetchUserNotifications();
     } catch (err) {
-      showToast(`Reply failed: ${err.message || 'Server error'}`);
+      showToast(`Reply failed: ${formatApiErrorMessage(err, 'Server error')}`);
     } finally {
       setReplyingClarificationId(null);
     }
@@ -576,9 +592,9 @@ export default function AdvisorDashboardView({
       setActiveTab('Dashboard');
     } catch (err) {
       // ADV-API-01: Cease local success simulation; surface actual server error without falsifying submitted metrics
-      console.warn('[AdvisorDashboardView] Live POST /advice failed:', err.message);
-      const errMsg = err.message || 'Server error';
-      setAdviceSubmitError(`Backend endpoint POST /projects/${targetProjId}/advice returned: ${errMsg}. Advice was not recorded.`);
+      console.warn('[AdvisorDashboardView] Live POST /advice failed:', err?.message);
+      const errMsg = formatApiErrorMessage(err, 'Server error');
+      setAdviceSubmitError(`Advice submission failed (POST /projects/${targetProjId}/advice): ${errMsg}`);
       showToast(`Submission failed: ${errMsg}`);
     } finally {
       setIsSubmittingAdvice(false);
@@ -603,7 +619,7 @@ export default function AdvisorDashboardView({
       }));
       setNotificationsList(normalized);
     } catch (err) {
-      setNotificationsError(err?.message || 'Unable to load notifications.');
+      setNotificationsError(formatApiErrorMessage(err, 'Unable to load notifications.'));
     }
   };
 
@@ -667,7 +683,7 @@ export default function AdvisorDashboardView({
       setRequirementsList(mapped);
     } catch (err) {
       setRequirementsList([]);
-      setRequirementsError(err?.message || 'Unable to load project regulatory requirements.');
+      setRequirementsError(formatApiErrorMessage(err, 'Unable to load project regulatory requirements.'));
     }
   };
 
@@ -920,8 +936,8 @@ export default function AdvisorDashboardView({
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      logoutUser();
+                    onClick={async () => {
+                      await logoutUser();
                       if (onSignOut) onSignOut();
                     }}
                     className="w-full flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-rose-400 hover:bg-rose-950/30 transition-colors cursor-pointer"
@@ -1019,8 +1035,8 @@ export default function AdvisorDashboardView({
               <div className="pt-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    logoutUser();
+                  onClick={async () => {
+                    await logoutUser();
                     if (onSignOut) onSignOut();
                   }}
                   className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
@@ -1035,6 +1051,38 @@ export default function AdvisorDashboardView({
 
         {/* Advisor Main Workspace Content Container */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6 overflow-x-hidden text-left">
+          {advisorLoadError && (
+            <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-rose-300">Advisor Workspace Data Error</p>
+                  <p className="text-slate-300 text-xs mt-1 leading-relaxed">{advisorLoadError}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    fetchInboxInvitations();
+                    fetchAssignedProjects();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdvisorLoadError(null)}
+                  className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* TAB 1: UNIFIED ADVISOR DASHBOARD matching media_1791949893756_6c538f7d.png */}
           {activeTab === 'Dashboard' && (
             <div className="space-y-6 animate-fadeIn">
@@ -1589,6 +1637,10 @@ export default function AdvisorDashboardView({
                     <div className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 text-xs text-slate-400">
                       Permitted documents will become accessible after accepting the project invitation.
                     </div>
+                  ) : resourcesError ? (
+                    <div className="p-4 rounded-xl bg-rose-950/30 border border-rose-500/40 text-xs text-rose-300">
+                      {resourcesError}
+                    </div>
                   ) : projectAttachments.length === 0 ? (
                     <div className="p-4 rounded-xl bg-[#0c0e12] border border-slate-800/80 text-xs text-slate-400">
                       No supporting PDF documents have been uploaded for this project yet.
@@ -1740,8 +1792,15 @@ export default function AdvisorDashboardView({
               {/* Requirements Table Card matching Image 3 (DEF-01) */}
               <div className="rounded-2xl border border-slate-800/90 bg-[#131519] shadow-lg p-6 overflow-hidden">
                 {requirementsError && (
-                  <div className="mb-4 p-3.5 rounded-xl border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300 font-medium">
-                    {requirementsError}
+                  <div className="mb-4 p-3.5 rounded-xl border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300 font-medium flex items-center justify-between gap-3">
+                    <span>{requirementsError}</span>
+                    <button
+                      type="button"
+                      onClick={loadScopedRequirements}
+                      className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer shrink-0"
+                    >
+                      Retry
+                    </button>
                   </div>
                 )}
                 {requirementsList.length === 0 ? (

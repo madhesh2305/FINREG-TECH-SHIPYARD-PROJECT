@@ -18,102 +18,10 @@ export function getRoleLabel(role) {
   return 'a Builder / Project Owner';
 }
 
-const DEFAULT_LOCAL_ACCOUNTS = {
-  'admin@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_admin_01',
-      user_id: 1,
-      name: 'Platform Administrator',
-      full_name: 'Platform Administrator',
-      email: 'admin@gmail.com',
-      role: 'ADMIN',
-      platform_role: 'ADMIN',
-      organization: 'FinRegTech ShipYard',
-    },
-  },
-  'admin@finregtech.io': {
-    password: 'Password123!',
-    user: {
-      id: 'usr_admin_seed',
-      user_id: 1,
-      name: 'Platform Administrator',
-      full_name: 'Platform Administrator',
-      email: 'admin@finregtech.io',
-      role: 'ADMIN',
-      platform_role: 'ADMIN',
-      organization: 'FinRegTech ShipYard',
-    },
-  },
-  'advisor@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_advisor_01',
-      user_id: 2,
-      name: 'Eleanor Vance',
-      full_name: 'Eleanor Vance',
-      email: 'advisor@gmail.com',
-      role: 'ADVISOR',
-      platform_role: 'ADVISOR',
-      organization: 'Vance Legal LLP',
-    },
-  },
-  'builder@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_builder_01',
-      user_id: 3,
-      name: 'Jun Developer',
-      full_name: 'Jun Developer',
-      email: 'builder@gmail.com',
-      role: 'BUILDER',
-      platform_role: 'BUILDER',
-      organization: 'FinRegTech ShipYard',
-    },
-  },
-  'doomsday@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_advisor_02',
-      user_id: 4,
-      name: 'Robert Downey',
-      full_name: 'Robert Downey',
-      email: 'doomsday@gmail.com',
-      role: 'ADVISOR',
-      platform_role: 'ADVISOR',
-      organization: 'Downey Regulatory Partners',
-    },
-  },
-  'zentom@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_builder_02',
-      user_id: 5,
-      name: 'Zendaya',
-      full_name: 'Zendaya',
-      email: 'zentom@gmail.com',
-      role: 'BUILDER',
-      platform_role: 'BUILDER',
-      organization: 'FinRegTech ShipYard',
-    },
-  },
-  'amririri@gmail.com': {
-    password: 'password123',
-    user: {
-      id: 'usr_builder_03',
-      user_id: 6,
-      name: 'Amritha',
-      full_name: 'Amritha',
-      email: 'amririri@gmail.com',
-      role: 'BUILDER',
-      platform_role: 'BUILDER',
-      organization: 'FinRegTech ShipYard',
-    },
-  },
-};
+const DEFAULT_LOCAL_ACCOUNTS = {};
 
 /**
- * Retrieves standalone frontend registered accounts
+ * Retrieves standalone cached user profile metadata (never stores plaintext credentials)
  */
 export function getLocalAccounts() {
   try {
@@ -126,12 +34,12 @@ export function getLocalAccounts() {
 }
 
 /**
- * Saves an account for standalone frontend authentication
+ * Saves cached user profile metadata without storing plaintext passwords in browser storage
  */
-export function saveLocalAccount(email, password, user) {
+export function saveLocalAccount(email, _password, user) {
   try {
     const accounts = getLocalAccounts();
-    accounts[email.toLowerCase().trim()] = { password, user };
+    accounts[email.toLowerCase().trim()] = { user };
     localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
   } catch (e) {}
 }
@@ -241,88 +149,44 @@ export async function registerUser({ name, email, password, organization = '', r
   if (roleLower.includes('advisor')) normalizedRole = 'ADVISOR';
   else if (roleLower.includes('admin')) normalizedRole = 'ADMIN';
 
-  let res = null;
-  let isBackendOffline = false;
+  // 1. Live backend registration only (never simulate local session tokens on failure)
+  const res = await apiCall('/auth/register', 'POST', {
+    full_name: cleanName,
+    email: cleanEmail,
+    password: cleanPassword,
+    role: normalizedRole,
+    organization: cleanOrg || undefined,
+  });
 
-  // 1. Attempt live backend registration; fall back to standalone mode only if backend is unreachable
-  try {
-    res = await apiCall('/auth/register', 'POST', {
-      full_name: cleanName,
-      email: cleanEmail,
-      password: cleanPassword,
-      role: normalizedRole,
-      organization: cleanOrg || undefined,
-    });
-  } catch (err) {
-    if (!isConnectionFailure(err)) {
-      throw err;
-    }
-    isBackendOffline = true;
-    console.info('[authService] Backend server unreachable. Completing registration in standalone mode.');
+  if (!res?.access_token || !res?.user_id) {
+    throw new Error('Registration failed: backend did not return an authenticated user session.');
   }
 
-  let token = res?.access_token || null;
-
-  // If live registration succeeded without issuing an access_token directly, sign in to get the JWT
-  if (!isBackendOffline && !token && res?.user_id) {
-    try {
-      const loginRes = await apiCall('/auth/login', 'POST', {
-        email: cleanEmail,
-        password: cleanPassword,
-      });
-      token = loginRes?.access_token || null;
-    } catch (_) {}
-  }
-
-  if (isBackendOffline) {
-    const existingAccounts = getLocalAccounts();
-    if (existingAccounts[cleanEmail]) {
-      throw new Error('An account with this email already exists. Please sign in instead.');
-    }
-    token = `session_token_${Date.now()}`;
-  }
-
-  if (token) {
-    setToken(token);
-  }
+  const token = res.access_token;
+  setToken(token);
 
   const createdUser = {
-    id: res?.user_id || `usr_${Date.now()}`,
-    user_id: res?.user_id || Date.now(),
-    name: res?.full_name || cleanName,
-    full_name: res?.full_name || cleanName,
-    email: res?.email || cleanEmail,
-    role: normalizeRole(res?.platform_role || normalizedRole),
-    platform_role: normalizeRole(res?.platform_role || normalizedRole),
-    organization: cleanOrg || 'Independent',
-    organization_name: cleanOrg || 'Independent Advisory Practice',
-    professional_title: normalizedRole === 'ADVISOR' ? 'Regulatory & Compliance Advisor' : undefined,
-    specialization: normalizedRole === 'ADVISOR' ? 'FCA & PRA Regulatory Advisory' : undefined,
-    bio: normalizedRole === 'ADVISOR' ? `Registered compliance advisor representing ${cleanOrg || 'Independent Advisory Practice'}.` : undefined,
-    is_active: res?.is_active !== false,
-    status: res?.is_active === false ? 'Inactive' : 'Active',
+    id: res.user_id,
+    user_id: res.user_id,
+    name: res.full_name || cleanName,
+    full_name: res.full_name || cleanName,
+    email: res.email || cleanEmail,
+    role: res.platform_role || normalizedRole,
+    platform_role: res.platform_role || normalizedRole,
+    organization: cleanOrg || undefined,
+    is_active: res.is_active !== false,
+    status: res.is_active === false ? 'Inactive' : 'Active',
   };
 
-  saveLocalAccount(cleanEmail, cleanPassword, createdUser);
+  saveLocalAccount(cleanEmail, null, createdUser);
   localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(createdUser));
-
-  logSecurityAuditEvent({
-    action: 'User registered',
-    event_type: 'Identity & Access',
-    actor_email: cleanEmail,
-    user: cleanEmail,
-    affectedResource: `User: ${cleanName} (${cleanEmail})`,
-    description: `New ${createdUser.role} account registered: ${cleanName}`,
-    status: 'SUCCESS',
-  });
 
   return { success: true, user: createdUser, access_token: token };
 }
 
 /**
- * Authenticates user credentials against the backend API.
- * Strictly surfaces live backend HTTP errors (401/403/etc.); falls back to local registered accounts
- * only when the backend server is unreachable (connection failure).
+ * Authenticates user credentials exclusively against the backend /auth/login API.
+ * Clears any stale session state and throws explicit backend/network errors on failure.
  * Payload: { email, password }
  */
 export async function loginUser(email, password, roleHint = 'BUILDER') {
@@ -334,7 +198,6 @@ export async function loginUser(email, password, roleHint = 'BUILDER') {
   }
 
   let data = null;
-  let isBackendOffline = false;
   try {
     data = await apiCall('/auth/login', 'POST', {
       email: cleanEmail,
@@ -346,72 +209,15 @@ export async function loginUser(email, password, roleHint = 'BUILDER') {
     if (errLower.includes('deactivate') || errLower.includes('inactive')) {
       throw new Error('Your account has been deactivated. Please contact your administrator.');
     }
-    if (!isConnectionFailure(err)) {
-      throw err;
-    }
-    isBackendOffline = true;
-    console.info('[authService] Backend server unreachable. Verifying credentials in standalone mode.');
-  }
-
-  if (isBackendOffline) {
-    const accounts = getLocalAccounts();
-    const localAcc = accounts[cleanEmail];
-    if (!localAcc) {
-      throw new Error('Backend server is unreachable and no matching local account was found. Please create an account first.');
-    }
-
-    if (localAcc.password !== cleanPassword) {
-      throw new Error('Invalid email or password.');
-    }
-
-    const isDeactivated =
-      isAccountDeactivated(cleanEmail, localAcc.user?.user_id || localAcc.user?.id) ||
-      (localAcc.user && (localAcc.user.is_active === false || localAcc.user.status === 'Inactive'));
-
-    if (isDeactivated) {
-      throw new Error('Your account has been deactivated. Please contact your administrator.');
-    }
-
-    const accountRole = normalizeRole(localAcc.user?.role || localAcc.user?.platform_role || 'BUILDER');
-    const requestedRole = normalizeRole(roleHint);
-
-    if (roleHint && accountRole !== requestedRole) {
-      throw new Error(
-        `Access denied: This account is registered as ${getRoleLabel(accountRole)} and cannot sign in as ${getRoleLabel(requestedRole)}. Please select the ${getRoleLabel(accountRole).replace(/^(a|an)\s+/i, '')} role to sign in.`
-      );
-    }
-
-    const offlineToken = `session_token_${Date.now()}`;
-    setToken(offlineToken);
-    const offlineUser = {
-      ...localAcc.user,
-      role: accountRole,
-      platform_role: accountRole,
-      is_active: true,
-      status: 'Active',
-    };
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(offlineUser));
-
-    logSecurityAuditEvent({
-      action: accountRole === 'ADMIN' ? 'Admin login' : 'User authentication',
-      event_type: 'Access Control',
-      actor_email: cleanEmail,
-      user: cleanEmail,
-      affectedResource: accountRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
-      description: `${accountRole} signed in (offline standalone session).`,
-      status: 'SUCCESS',
-    });
-
-    return { access_token: offlineToken, token_type: 'bearer', user: offlineUser };
+    throw err;
   }
 
   if (!data || !data.access_token) {
     clearToken();
-    throw new Error('Authentication failed: No access token returned by server.');
+    throw new Error('Authentication failed. Backend did not issue an access token.');
   }
 
-  // Check if account was marked inactive in backend
-  if (data.is_active === false || isAccountDeactivated(cleanEmail, data.user_id)) {
+  if (data.is_active === false) {
     clearToken();
     throw new Error('Your account has been deactivated. Please contact your administrator.');
   }
@@ -443,18 +249,8 @@ export async function loginUser(email, password, roleHint = 'BUILDER') {
     status: data.is_active === false ? 'Inactive' : 'Active',
   };
 
-  saveLocalAccount(cleanEmail, cleanPassword, user);
+  saveLocalAccount(cleanEmail, null, user);
   localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
-
-  logSecurityAuditEvent({
-    action: accountRole === 'ADMIN' ? 'Admin login' : 'User authentication',
-    event_type: 'Access Control',
-    actor_email: cleanEmail,
-    user: cleanEmail,
-    affectedResource: accountRole === 'ADMIN' ? 'Admin Workspace Portal' : 'Authentication Gateway',
-    description: `${accountRole} signed in with verified backend session.`,
-    status: 'SUCCESS',
-  });
 
   return { access_token: token, token_type: data.token_type || 'bearer', user };
 }
@@ -492,6 +288,16 @@ export async function getCurrentUser() {
   const token = getToken();
   if (!token) return null;
 
+  // Purge synthetic offline placeholder tokens from prior standalone builds
+  if (String(token).startsWith('session_token_')) {
+    clearToken();
+    try {
+      localStorage.removeItem(CURRENT_USER_KEY);
+      localStorage.removeItem('currentUser');
+    } catch {}
+    return null;
+  }
+
   try {
     const data = await apiCall('/users/me', 'GET');
     if (data && data.user_id) {
@@ -521,17 +327,16 @@ export async function getCurrentUser() {
     }
   } catch (err) {
     const msg = (err?.message || '').toLowerCase();
-    // If explicit 401 Unauthorized or account deactivated, clear session
-    if (msg.includes('401') || msg.includes('deactivate') || msg.includes('inactive')) {
+    const isAccountDeact = /\b(user|account)\b.{0,25}\b(deactivated|inactive|suspended)\b/i.test(msg);
+    if (err?.status === 401 || isAccountDeact) {
       clearToken();
       try {
         localStorage.removeItem(CURRENT_USER_KEY);
         localStorage.removeItem('currentUser');
-        localStorage.removeItem('finreg_projects');
-      } catch (e) {}
+      } catch {}
       return null;
     }
-    // If backend offline / network failure, maintain cached session
+    // If backend offline / network failure or transient 5xx, maintain cached session
   }
 
   try {
@@ -555,9 +360,8 @@ let inFlightLogoutPromise = null;
 
 /**
  * Signs out the current user and completely cleans up session storage
- * (AUTH-LOGOUT-01: Sends /auth/logout with active Bearer token BEFORE clearing browser storage)
  * (AUTH-04: Prevents duplicate logout calls from sending repeated jti token revocation requests)
- * (Item A-5: Purges session keys to prevent cross-account data leakage)
+ * (Item A-5: Purges all finreg_* keys to prevent cross-account data leakage)
  */
 export async function logoutUser() {
   if (inFlightLogoutPromise) {
@@ -566,47 +370,53 @@ export async function logoutUser() {
 
   const token = getToken();
 
+  // Clear local session state immediately so concurrent handlers do not reuse credentials,
+  // while still forwarding the captured Bearer token to backend /auth/logout for revocation.
+  clearToken();
+  clearApiCache();
+
+  try {
+    // Preserve UI preferences
+    const preservedTheme = localStorage.getItem('theme');
+    const preservedDark = localStorage.getItem('isDarkMode');
+
+    // Collect all keys to remove (all finreg_* and auth/user keys)
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (
+        key &&
+        (key.startsWith('finreg_') ||
+          key === CURRENT_USER_KEY ||
+          key === 'currentUser' ||
+          key === 'authToken' ||
+          key === 'token' ||
+          key === 'access_token')
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+    // Restore UI theme preferences
+    if (preservedTheme) localStorage.setItem('theme', preservedTheme);
+    if (preservedDark) localStorage.setItem('isDarkMode', preservedDark);
+  } catch (e) {}
+
   inFlightLogoutPromise = (async () => {
     try {
       if (token && !String(token).startsWith('session_token_')) {
-        await apiCall('/auth/logout', 'POST');
+        await apiCall('/auth/logout', 'POST', null, { token });
       }
     } catch (e) {
-      // Safe to clear local session if token is already expired or revoked
+      // Idempotent handling if token was already revoked or expired server-side
     } finally {
-      clearToken();
-      clearApiCache();
-      try {
-        const preservedTheme = localStorage.getItem('theme');
-        const preservedDark = localStorage.getItem('isDarkMode');
-
-        const keysToRemove = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (
-            key &&
-            key !== LOCAL_ACCOUNTS_KEY &&
-            (key.startsWith('finreg_') ||
-              key === CURRENT_USER_KEY ||
-              key === 'currentUser' ||
-              key === 'authToken' ||
-              key === 'token' ||
-              key === 'access_token')
-          ) {
-            keysToRemove.push(key);
-          }
-        }
-
-        keysToRemove.forEach((k) => localStorage.removeItem(k));
-
-        if (preservedTheme) localStorage.setItem('theme', preservedTheme);
-        if (preservedDark) localStorage.setItem('isDarkMode', preservedDark);
-      } catch (e) {}
       inFlightLogoutPromise = null;
     }
   })();
 
-  return inFlightLogoutPromise;
+  return await inFlightLogoutPromise;
 }
 
 export function getRegisteredUsers() {

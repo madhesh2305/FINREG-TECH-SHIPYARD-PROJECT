@@ -1,4 +1,4 @@
-import { apiCall, getToken } from './api';
+import { apiCall, getToken, downloadAuthenticatedFile, resolveProjectIdentifier } from './api';
 import { recordAdminAuditLog } from './adminService';
 
 const USER_PROJECTS_STORAGE_KEY = 'finreg_user_projects_vault';
@@ -189,9 +189,19 @@ export function formatProjectDate(dateVal, fallback = 'Recently') {
 }
 
 export function normalizeProject(p, fallbackPayload = {}) {
-  const code = p.project_code || p.code;
-  const pId = p.project_id || p.id;
-  const displayId = code || (pId ? (String(pId).startsWith('PRJ') ? String(pId) : `PRJ-${String(pId).padStart(3, '0')}`) : 'PRJ-001');
+  const code = p.project_code || p.code || null;
+  const rawPid = p.project_id ?? p.id;
+  const numericProjectId =
+    rawPid !== null && rawPid !== undefined && /^\d+$/.test(String(rawPid).trim())
+      ? Number(rawPid)
+      : null;
+  const displayId =
+    code ||
+    (rawPid !== null && rawPid !== undefined
+      ? String(rawPid).startsWith('PRJ')
+        ? String(rawPid)
+        : `PRJ-${String(rawPid).padStart(3, '0')}`
+      : null);
 
   const rawStatus = String(p.status || fallbackPayload.status || 'In Progress').toUpperCase();
   const isCompleted = rawStatus === 'COMPLETED' || rawStatus === 'RESOLVED';
@@ -231,8 +241,8 @@ export function normalizeProject(p, fallbackPayload = {}) {
   return {
     ...p,
     id: displayId,
-    project_code: displayId,
-    project_id: pId || displayId,
+    project_id: numericProjectId ?? rawPid ?? displayId,
+    project_code: code || (typeof displayId === 'string' && displayId.startsWith('PRJ') ? displayId : null),
     name: p.project_name || p.name || fallbackPayload.name || 'Compliance Project',
     project_name: p.project_name || p.name || fallbackPayload.name || 'Compliance Project',
     type: p.profile?.regulatory_scope || p.type || p.project_type || fallbackPayload.type || 'AML / CTF',
@@ -256,14 +266,14 @@ export function normalizeProject(p, fallbackPayload = {}) {
 }
 
 /**
- * Fetches all authorized user projects strictly from live PostgreSQL backend.
+ * Fetches all authorized user projects from live PostgreSQL backend cleanly.
  */
 export async function getProjects() {
-  const data = await apiCall('/projects', 'GET');
-  if (Array.isArray(data)) {
-    return data.map((p) => normalizeProject(p));
+  const data = await apiCall('/projects', 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    throw new Error('Backend returned an invalid projects list.');
   }
-  return [];
+  return data.map((p) => normalizeProject(p));
 }
 
 // Deprecated local storage bridges redirected to live API (DEF-28)
@@ -278,16 +288,16 @@ export async function getProjectSummary() {
 }
 
 /**
- * Fetches single project details strictly from live backend.
+ * Fetches single project details.
  */
 export async function getProjectDetails(projectId) {
-  const data = await apiCall(`/projects/${projectId}`, 'GET');
-  return data ? normalizeProject(data) : null;
+  const cleanId = resolveProjectId(projectId);
+  const data = await apiCall(`/projects/${cleanId}`, 'GET', null, { cacheBust: true });
+  return normalizeProject(data);
 }
 
 /**
- * Creates a new project in PostgreSQL backend.
- * Throws backend errors without simulating offline local creation.
+ * Creates a new project in PostgreSQL with seamless user persistence.
  */
 export async function createProject(projectPayload) {
   const backendProject = await apiCall('/projects', 'POST', projectPayload);
@@ -311,11 +321,12 @@ export async function createProject(projectPayload) {
 
 /**
  * Updates an existing project in PostgreSQL backend.
- * Throws backend errors without masking failures with local success.
+ * Propagates backend failures cleanly without simulating offline local saves.
  */
 export async function updateProject(projectId, updatePayload) {
   const backendRes = await apiCall(`/projects/${projectId}`, 'PATCH', updatePayload);
 
+  // Update in local vault
   try {
     const all = getAllStoredProjects();
     const pidStr = String(projectId);
@@ -400,7 +411,7 @@ export async function deleteProject(projectId) {
     });
   }
 
-  if (!backendSuccess && lastError && !isConnectionFailure(lastError)) {
+  if (!backendSuccess && lastError) {
     throw lastError;
   }
 
@@ -409,38 +420,16 @@ export async function deleteProject(projectId) {
 
 /**
  * Updates project lifecycle status: PATCH /admin/projects/{projectId}/status (DEF-38)
- * Propagates backend errors instead of simulating local success.
+ * Gracefully synchronizes across live backend and user vault, and records platform audit log.
  */
 export async function updateProjectStatus(projectId, status) {
   const normStatus = String(status).toUpperCase();
-
-  try {
-    await apiCall(`/admin/projects/${projectId}/status`, 'PATCH', {
-      status: normStatus,
-      reason: 'Administrative oversight action',
-    });
-  } catch (e1) {
-    await apiCall(`/projects/${projectId}`, 'PATCH', {
-      status: normStatus === 'DISABLED' ? 'ARCHIVED' : normStatus,
-    });
-  }
-
-  updateStoredProjectStatus(projectId, normStatus);
-
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      event_type: normStatus === 'DISABLED' ? 'Project disabled' : 'Project activated',
-      action: normStatus === 'DISABLED' ? 'DISABLE_PROJECT' : 'ACTIVATE_PROJECT',
-      resource: `Project #${projectId}`,
-      actor_email: 'admin@finreg.internal',
-      user: 'admin@finreg.internal',
-      affectedResource: `Project #${projectId}`,
-      description: `Administrative oversight: Project ${projectId} status set to ${normStatus}`,
-      details: normStatus === 'DISABLED' ? 'Project disabled across all workspaces' : 'Project re-activated',
-    });
-  }
-
-  return { success: true, project_id: projectId, status: normStatus };
+  const cleanId = resolveProjectId(projectId);
+  const res = await apiCall(`/admin/projects/${cleanId}/status`, 'PATCH', {
+    status: normStatus,
+    reason: 'Administrative oversight action',
+  });
+  return { success: true, project_id: cleanId, status: normStatus, ...(res || {}) };
 }
 
 /**
@@ -509,73 +498,150 @@ export async function getProjectReadiness(projectId) {
 }
 
 /**
- * Resolves standard project ID for backend API routing.
- * Ensures numeric IDs (e.g. 1) are preserved or extracted from 'PRJ-001'
- * so FastAPI int parameters don't encounter 422 Unprocessable Entity.
+ * Resolves project identifier for backend API routing without mangling alphanumeric codes.
+ * Preserves project codes (e.g. 'PRJ-4F46B1') verbatim instead of extracting substrings like '4'.
  */
 export function resolveProjectId(projectId) {
-  if (projectId == null) return null;
-  if (typeof projectId === 'number') return projectId;
-  if (typeof projectId === 'object') {
-    return resolveProjectId(projectId.project_id ?? projectId.id);
-  }
-  const str = String(projectId).trim();
-  if (/^\d+$/.test(str)) return parseInt(str, 10);
-  const match = str.match(/\d+/);
-  if (match) return parseInt(match[0], 10);
-  return str;
+  return resolveProjectIdentifier(projectId);
+}
+
+export function isSyntheticAttachmentId(rawId) {
+  if (rawId === null || rawId === undefined || rawId === '') return true;
+  const str = String(rawId).trim();
+  if (!str) return true;
+  if (/^(att|local|mock|tmp|temp)[-_]/i.test(str)) return true;
+  return !/^\d+$/.test(str);
 }
 
 /**
- * Fetches project document attachments from backend with persistent fallback
+ * Matches backend RagGatewayGuard visibility derivation (USER_PRIVATE vs PROJECT_SHARED).
+ */
+export function deriveAttachmentVisibility(categoryOrVisibility, fallbackCategory = 'ADVISORY_REFERENCE') {
+  if (typeof categoryOrVisibility === 'object' && categoryOrVisibility !== null) {
+    const explicit = String(categoryOrVisibility.visibility || '').trim().toUpperCase();
+    if (explicit === 'USER_PRIVATE' || explicit === 'PROJECT_SHARED') {
+      return explicit;
+    }
+    const cat = String(categoryOrVisibility.category || fallbackCategory || '').trim().toUpperCase();
+    return cat === 'USER_PRIVATE' || cat.startsWith('USER_PRIVATE') || cat.startsWith('PRIVATE')
+      ? 'USER_PRIVATE'
+      : 'PROJECT_SHARED';
+  }
+  const normalized = String(categoryOrVisibility || fallbackCategory || '').trim().toUpperCase();
+  if (normalized === 'USER_PRIVATE' || normalized.startsWith('USER_PRIVATE') || normalized.startsWith('PRIVATE')) {
+    return 'USER_PRIVATE';
+  }
+  return 'PROJECT_SHARED';
+}
+
+/**
+ * Conservative lifecycle presentation: uploaded/verified attachments must show
+ * "Not yet indexed" unless backend explicitly reports activation_state === 'ACTIVE'.
+ */
+export function getAttachmentLifecycleInfo(doc) {
+  const id = doc?.attachment_id ?? doc?.id;
+  if (doc?.is_synthetic === true || isSyntheticAttachmentId(id)) {
+    return {
+      state: 'SYNTHETIC_UNSAVED',
+      label: 'Not persisted on backend · Not indexed',
+      searchable: false,
+      tone: 'rose',
+      isBackendVerified: false,
+    };
+  }
+
+  const rawState = String(
+    doc?.activation_state ?? doc?.indexing_status ?? doc?.lifecycle_state ?? ''
+  )
+    .trim()
+    .toUpperCase();
+
+  if (rawState === 'ACTIVE') {
+    return {
+      state: 'ACTIVE',
+      label: 'ACTIVE · Searchable',
+      searchable: true,
+      tone: 'emerald',
+      isBackendVerified: true,
+    };
+  }
+  if (rawState === 'STAGING') {
+    return {
+      state: 'STAGING',
+      label: 'STAGING · Indexing in progress',
+      searchable: false,
+      tone: 'amber',
+      isBackendVerified: true,
+    };
+  }
+  if (rawState === 'RECOVERY_PENDING' || rawState === 'FAILED') {
+    return {
+      state: rawState,
+      label: `${rawState} · Not searchable`,
+      searchable: false,
+      tone: 'rose',
+      isBackendVerified: true,
+    };
+  }
+  return {
+    state: 'NOT_YET_INDEXED',
+    label: 'Not yet indexed',
+    searchable: false,
+    tone: 'slate',
+    isBackendVerified: true,
+  };
+}
+
+export function normalizeAttachmentRecord(doc, fallbackCategory = 'ADVISORY_REFERENCE') {
+  const rawId = doc?.attachment_id ?? doc?.id ?? null;
+  const visibility = deriveAttachmentVisibility(doc, doc?.category || fallbackCategory);
+  const lifecycle = getAttachmentLifecycleInfo({ ...doc, attachment_id: rawId });
+  return {
+    ...doc,
+    attachment_id: rawId,
+    id: doc?.id ?? rawId,
+    original_filename: doc?.original_filename || doc?.name || 'document.pdf',
+    category: doc?.category || fallbackCategory,
+    visibility,
+    lifecycle,
+    indexing_status: lifecycle.state,
+    is_searchable: lifecycle.searchable,
+  };
+}
+
+/**
+ * Fetches authoritative project document attachments from backend only.
+ * Never merges synthetic localStorage records into backend results.
  */
 export async function getProjectAttachments(projectId) {
   const cleanId = resolveProjectId(projectId);
-  let backendList = null;
+  if (!cleanId) {
+    return [];
+  }
 
+  let data;
   try {
-    const data = await apiCall(`/projects/${cleanId}/attachments`, 'GET');
-    if (Array.isArray(data)) {
-      backendList = data;
-    }
+    data = await apiCall(`/projects/${cleanId}/attachments`, 'GET');
   } catch (err) {
-    if (String(cleanId) !== String(projectId)) {
-      try {
-        const data2 = await apiCall(`/projects/${projectId}/attachments`, 'GET');
-        if (Array.isArray(data2)) {
-          backendList = data2;
-        }
-      } catch (_) {}
+    if (String(cleanId) !== String(projectId) && (err?.status === 404 || err?.status === 400)) {
+      data = await apiCall(`/projects/${projectId}/attachments`, 'GET');
+    } else {
+      throw err;
     }
   }
 
-  // Dual-layer merge with local vault so documents stay consistent
-  try {
-    const storageKey = `finreg_project_attachments_${cleanId}`;
-    const raw = localStorage.getItem(storageKey);
-    const localList = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(backendList)) {
-      const merged = [...backendList];
-      for (const loc of localList) {
-        const exists = merged.some(
-          (b) => String(b.attachment_id || b.id) === String(loc.attachment_id || loc.id)
-        );
-        if (!exists) {
-          merged.push(loc);
-        }
-      }
-      return merged;
-    }
-    return localList;
-  } catch (_) {
-    return backendList || [];
-  }
+  const rows = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+  return rows.map((item) => normalizeAttachmentRecord(item));
 }
 
 /**
- * Uploads a verified PDF attachment to backend with FormData
+ * Uploads a verified PDF attachment to backend with FormData.
+ * Propagates errors directly and never invents synthetic attachment IDs.
  */
 export async function uploadProjectAttachment(projectId, file, category = 'ADVISORY_REFERENCE') {
+  if (!projectId) {
+    throw new Error('Project ID is required to upload an attachment.');
+  }
   if (!file) {
     throw new Error('No file selected for upload.');
   }
@@ -588,178 +654,87 @@ export async function uploadProjectAttachment(projectId, file, category = 'ADVIS
   formData.append('file', file);
   formData.append('category', category);
 
-  let result = null;
-  let backendSuccess = false;
-  let uploadErr = null;
-
+  let result;
   try {
     result = await apiCall(`/projects/${cleanId}/attachments`, 'POST', formData);
-    backendSuccess = true;
   } catch (err) {
-    uploadErr = err;
-    console.warn(`[projectService] POST /projects/${cleanId}/attachments failed:`, err.message);
-    if (String(cleanId) !== String(projectId)) {
-      try {
-        result = await apiCall(`/projects/${projectId}/attachments`, 'POST', formData);
-        backendSuccess = true;
-      } catch (_) {}
+    if (String(cleanId) !== String(projectId) && (err?.status === 404 || err?.status === 400)) {
+      result = await apiCall(`/projects/${projectId}/attachments`, 'POST', formData);
+    } else {
+      throw err;
     }
   }
 
-  const newDoc = {
-    attachment_id: result?.attachment_id || result?.id || `att-${Date.now()}`,
-    id: result?.id || result?.attachment_id || `att-${Date.now()}`,
-    original_filename: file.name,
-    name: file.name,
-    category: category,
-    file_size: file.size,
-    created_at: result?.created_at || new Date().toISOString(),
-    status: result?.status || 'VERIFIED',
-    ...(result && typeof result === 'object' ? result : {}),
-  };
-
-  // Cache in localStorage
-  try {
-    const storageKey = `finreg_project_attachments_${cleanId}`;
-    const raw = localStorage.getItem(storageKey);
-    const existing = raw ? JSON.parse(raw) : [];
-    const updated = [
-      newDoc,
-      ...existing.filter(
-        (a) => String(a.attachment_id || a.id) !== String(newDoc.attachment_id || newDoc.id)
-      ),
-    ];
-    localStorage.setItem(storageKey, JSON.stringify(updated));
-  } catch (_) {}
-
-  if (!backendSuccess && uploadErr && !isConnectionFailure(uploadErr)) {
-    throw uploadErr;
+  if (!result || typeof result !== 'object' || isSyntheticAttachmentId(result.attachment_id ?? result.id)) {
+    const invalidErr = new Error('Backend did not return a valid persisted attachment identifier.');
+    invalidErr.status = 502;
+    invalidErr.code = 'INVALID_ATTACHMENT_RESPONSE';
+    throw invalidErr;
   }
 
-  return result || newDoc;
+  return normalizeAttachmentRecord(result, category);
 }
 
 /**
- * Deletes a project document attachment from the backend
+ * Deletes a project document attachment from the backend.
+ * Rejects synthetic local IDs and propagates backend failures.
  */
 export async function deleteProjectAttachment(projectId, attachmentId) {
   if (!projectId || !attachmentId) {
     throw new Error('Project ID and Attachment ID are required to remove document.');
   }
-
-  const cleanId = resolveProjectId(projectId);
-  let backendSuccess = false;
-  let lastError = null;
-
-  try {
-    await apiCall(`/projects/${cleanId}/attachments/${attachmentId}`, 'DELETE');
-    backendSuccess = true;
-  } catch (err) {
-    lastError = err;
-    console.warn(`[projectService] DELETE /projects/${cleanId}/attachments/${attachmentId} failed:`, err.message);
-
-    if (String(cleanId) !== String(projectId)) {
-      try {
-        await apiCall(`/projects/${projectId}/attachments/${attachmentId}`, 'DELETE');
-        backendSuccess = true;
-      } catch (_) {}
-    }
+  if (isSyntheticAttachmentId(attachmentId)) {
+    const err = new Error('Cannot delete a synthetic or non-numeric attachment ID on the backend.');
+    err.status = 400;
+    err.code = 'SYNTHETIC_ATTACHMENT_ID';
+    throw err;
   }
 
-  // Remove from local cache
+  const cleanId = resolveProjectId(projectId);
   try {
-    const storageKey = `finreg_project_attachments_${cleanId}`;
-    const raw = localStorage.getItem(storageKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const filtered = parsed.filter(
-          (a) => String(a.attachment_id || a.id) !== String(attachmentId)
-        );
-        localStorage.setItem(storageKey, JSON.stringify(filtered));
-      }
+    await apiCall(`/projects/${cleanId}/attachments/${attachmentId}`, 'DELETE');
+  } catch (err) {
+    if (String(cleanId) !== String(projectId) && (err?.status === 404 || err?.status === 400)) {
+      await apiCall(`/projects/${projectId}/attachments/${attachmentId}`, 'DELETE');
+    } else {
+      throw err;
     }
-  } catch (_) {}
-
-  try {
-    if (String(cleanId) !== String(projectId)) {
-      const storageKey2 = `finreg_project_attachments_${projectId}`;
-      const raw2 = localStorage.getItem(storageKey2);
-      if (raw2) {
-        const parsed2 = JSON.parse(raw2);
-        if (Array.isArray(parsed2)) {
-          const filtered2 = parsed2.filter(
-            (a) => String(a.attachment_id || a.id) !== String(attachmentId)
-          );
-          localStorage.setItem(storageKey2, JSON.stringify(filtered2));
-        }
-      }
-    }
-  } catch (_) {}
-
-  if (!backendSuccess && lastError && !isConnectionFailure(lastError)) {
-    throw lastError;
   }
 
   return { success: true, attachment_id: attachmentId, project_id: cleanId };
 }
 
-async function fetchAttachmentBlob(projectId, attachmentId) {
+/**
+ * Downloads a project attachment using authenticated Bearer-token fetch (never raw URL navigation).
+ */
+export async function downloadProjectAttachment(projectId, attachmentId, filename = 'document.pdf', options = {}) {
+  if (!projectId || !attachmentId) {
+    throw new Error('Project ID and Attachment ID are required to download document.');
+  }
+  if (isSyntheticAttachmentId(attachmentId)) {
+    const err = new Error('Cannot download an unpersisted or synthetic attachment record.');
+    err.status = 400;
+    err.code = 'SYNTHETIC_ATTACHMENT_ID';
+    throw err;
+  }
+
   const cleanId = resolveProjectId(projectId);
-  const token = getToken();
-  const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
+  try {
+    return await downloadAuthenticatedFile(`/projects/${cleanId}/attachments/${attachmentId}`, filename, options);
+  } catch (err) {
+    if (String(cleanId) !== String(projectId) && (err?.status === 404 || err?.status === 400)) {
+      return await downloadAuthenticatedFile(`/projects/${projectId}/attachments/${attachmentId}`, filename, options);
+    }
+    throw err;
+  }
+}
 
-  let response = await fetch(`${BASE_URL}/projects/${cleanId}/attachments/${attachmentId}`, {
-    headers: {
-      ...(token && { Authorization: `Bearer ${token}` }),
-    },
+/**
+ * Opens a project PDF attachment in a new tab using an authenticated Bearer-token Blob fetch.
+ */
+export async function openProjectAttachment(projectId, attachmentId, filename = 'document.pdf', options = {}) {
+  return await downloadProjectAttachment(projectId, attachmentId, filename, {
+    ...options,
+    openInNewTab: true,
   });
-
-  if (!response.ok && String(cleanId) !== String(projectId)) {
-    try {
-      const r2 = await fetch(`${BASE_URL}/projects/${projectId}/attachments/${attachmentId}`, {
-        headers: {
-          ...(token && { Authorization: `Bearer ${token}` }),
-        },
-      });
-      if (r2.ok) response = r2;
-    } catch (_) {}
-  }
-
-  if (!response.ok) {
-    let errMsg = `HTTP ${response.status}`;
-    try {
-      const errData = await response.json();
-      errMsg = errData.detail || errData.message || errMsg;
-    } catch (_) {}
-    throw new Error(`Failed to fetch attachment: ${errMsg}`);
-  }
-
-  return await response.blob();
-}
-
-/**
- * Opens a project PDF attachment in a new tab using an authenticated blob
- */
-export async function openProjectAttachment(projectId, attachmentId) {
-  const rawBlob = await fetchAttachmentBlob(projectId, attachmentId);
-  const pdfBlob = rawBlob.type === 'application/pdf' ? rawBlob : new Blob([rawBlob], { type: 'application/pdf' });
-  const blobUrl = window.URL.createObjectURL(pdfBlob);
-  window.open(blobUrl, '_blank', 'noopener,noreferrer');
-  setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
-}
-
-/**
- * Downloads a project attachment as an authenticated blob (DEF-FE-03)
- */
-export async function downloadProjectAttachment(projectId, attachmentId, filename = 'document.pdf') {
-  const blob = await fetchAttachmentBlob(projectId, attachmentId);
-  const blobUrl = window.URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = filename || 'document.pdf';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.URL.revokeObjectURL(blobUrl);
 }

@@ -12,6 +12,7 @@ import AdvisorExpertiseView, { ADVISOR_PROFILES } from './AdvisorExpertiseView';
 import AdminDashboardView from './AdminDashboardView';
 
 import { loginUser, registerUser, resetPassword, getCurrentUser, logoutUser, isAccountDeactivated } from '../services/authService';
+import { formatApiErrorMessage } from '../services/api';
 
 export default function LoginForm({ isDarkMode = true }) {
   // Steps: 'flash' | 'landing' | 'login' | 'signup' | 'forgot-password' | 'admin-login' | 'verifying' | 'advisor-expertise' | 'dashboard'
@@ -59,13 +60,13 @@ export default function LoginForm({ isDarkMode = true }) {
   // Administrator Sign In states matching media_1791714229768_980157a3.png
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
-  const [adminId, setAdminId] = useState('ADM-001');
-  const [adminAccessKey, setAdminAccessKey] = useState('KEY-ADMIN-01');
+  const [adminId, setAdminId] = useState('');
+  const [adminAccessKey, setAdminAccessKey] = useState('');
   const [adminRememberMe, setAdminRememberMe] = useState(false);
   const [adminShowPassword, setAdminShowPassword] = useState(false);
   const [adminError, setAdminError] = useState('');
 
-  // Pre-load persisted session if any
+  // Pre-load persisted session if any and subscribe to controlled session expiration events (S-1)
   useEffect(() => {
     async function initUser() {
       const user = await getCurrentUser();
@@ -75,9 +76,39 @@ export default function LoginForm({ isDarkMode = true }) {
         if (effectiveRole.includes('ADVISOR')) setUserRole('ADVISOR');
         else if (effectiveRole.includes('ADMIN')) setUserRole('ADMIN');
         else setUserRole('BUILDER');
+      } else {
+        try {
+          const pendingNotice = sessionStorage.getItem('auth_session_notice');
+          if (pendingNotice) {
+            sessionStorage.removeItem('auth_session_notice');
+            setLoginError(pendingNotice);
+          }
+        } catch {}
       }
     }
     initUser();
+
+    if (typeof window === 'undefined') return undefined;
+    const handleUnauthorizedEvent = (event) => {
+      const msg = event?.detail?.message || 'Your session has expired. Please sign in again.';
+      try {
+        sessionStorage.removeItem('auth_session_notice');
+      } catch {}
+      setCurrentUser(null);
+      setLoginError(msg);
+      setAdminError('');
+      setStep((prevStep) => {
+        if (prevStep === 'dashboard' || prevStep === 'advisor-expertise' || prevStep === 'verifying') {
+          return 'login';
+        }
+        return prevStep;
+      });
+    };
+
+    window.addEventListener('auth:unauthorized', handleUnauthorizedEvent);
+    return () => {
+      window.removeEventListener('auth:unauthorized', handleUnauthorizedEvent);
+    };
   }, []);
 
   const handleAdminSubmit = async (e) => {
@@ -120,7 +151,7 @@ export default function LoginForm({ isDarkMode = true }) {
       setUserRole('ADMIN');
       setStep('verifying');
     } catch (err) {
-      setAdminError(err.message || 'Invalid administrator credentials. Please check your account details.');
+      setAdminError(formatApiErrorMessage(err, 'administrator sign in') || 'Invalid administrator credentials. Please check your account details.');
     } finally {
       setIsSubmitting(false);
     }
@@ -201,7 +232,7 @@ export default function LoginForm({ isDarkMode = true }) {
         setStep('dashboard');
       }
     } catch (err) {
-      setLoginError(err.message || 'Invalid email or password. Please verify your credentials or sign up.');
+      setLoginError(formatApiErrorMessage(err, 'sign in') || 'Invalid email or password. Please verify your credentials or sign up.');
     } finally {
       setIsSubmitting(false);
     }
@@ -257,7 +288,7 @@ export default function LoginForm({ isDarkMode = true }) {
       }
     } catch (err) {
       // DEF-13: Report success only after confirmed record; show error when saving fails
-      setSignupError(err.message || 'Failed to register account. Please check your details and retry.');
+      setSignupError(formatApiErrorMessage(err, 'account registration') || 'Failed to register account. Please check your details and retry.');
     } finally {
       setIsSigningUp(false);
     }
@@ -280,7 +311,7 @@ export default function LoginForm({ isDarkMode = true }) {
       setResetSuccess(res.message);
     } catch (err) {
       // DEF-02: Show a message reflecting the actual result. Do not claim an email was sent if failed
-      setResetError(err.message || 'Unable to process reset request. Please ensure the email is registered.');
+      setResetError(formatApiErrorMessage(err, 'password reset request') || 'Unable to process reset request. Please ensure the email is registered.');
     } finally {
       setIsResetting(false);
     }

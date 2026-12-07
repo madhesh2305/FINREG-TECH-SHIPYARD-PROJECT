@@ -1,81 +1,102 @@
-import React, { useState, useEffect } from 'react';
-import { ArrowLeft, Check, ChevronDown, Calendar } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { ArrowLeft, Check, ChevronDown, Calendar, AlertTriangle } from 'lucide-react';
 import { recordDecision, getProjectDecisions } from '../services/decisionService';
 import { getProjectAdvice } from '../services/advisorService';
+import { formatApiErrorMessage, resolveProjectIdentifier } from '../services/api';
 
 export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
   const [selectedRecord, setSelectedRecord] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
+  const [decisionsError, setDecisionsError] = useState(null);
 
-  const targetProjectId = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
+  const targetProjectId = resolveProjectIdentifier(activeProject);
 
   // Decision Records initialized to empty array (ready for live backend records)
   const [records, setRecords] = useState([]);
   const [acceptedAdvicePendingDecision, setAcceptedAdvicePendingDecision] = useState([]);
 
   // Live decisions and accepted advice fetch from backend PostgreSQL database (UAT-DECISION-01)
-  useEffect(() => {
-    let isMounted = true;
-    async function fetchDecisions() {
-      if (!targetProjectId) {
-        if (isMounted) {
-          setRecords([]);
-          setAcceptedAdvicePendingDecision([]);
-        }
+  const fetchDecisions = useCallback(async (isMountedCheck = () => true) => {
+    setDecisionsError(null);
+    if (!targetProjectId) {
+      if (isMountedCheck()) {
+        setRecords([]);
+        setAcceptedAdvicePendingDecision([]);
+      }
+      return;
+    }
+    try {
+      const [decResult, advResult] = await Promise.allSettled([
+        getProjectDecisions(targetProjectId),
+        getProjectAdvice(targetProjectId),
+      ]);
+
+      if (!isMountedCheck()) return;
+
+      if (decResult.status === 'rejected') {
+        setRecords([]);
+        setAcceptedAdvicePendingDecision([]);
+        setDecisionsError(formatApiErrorMessage(decResult.reason, 'project decisions'));
         return;
       }
-      try {
-        const [liveDecisions, liveAdvice] = await Promise.all([
-          getProjectDecisions(targetProjectId).catch(() => []),
-          getProjectAdvice(targetProjectId).catch(() => []),
-        ]);
 
-        if (!isMounted) return;
+      const liveDecisions = decResult.value;
+      const liveAdvice = advResult.status === 'fulfilled' ? advResult.value : [];
+      if (advResult.status === 'rejected') {
+        setDecisionsError(formatApiErrorMessage(advResult.reason, 'accepted project advice'));
+      }
 
-        const mappedDecisions = Array.isArray(liveDecisions)
-          ? liveDecisions.map((d) => {
-              const isClosed = d.decision_type === 'ACCEPT' || d.decision_type === 'REJECT';
-              return {
-                id: `DEC-${d.decision_id}`,
-                decision_id: d.decision_id,
-                advice_id: d.advice_id || null,
-                requirement: d.decision_rationale
-                  ? d.decision_rationale.slice(0, 40) + '...'
-                  : 'Compliance Decision',
-                citation: 'Binding Governance Decision',
-                advisor: d.decider_name || 'Project Owner',
-                adviceStatus: 'ACCEPTED',
-                adviceStatusType: 'emerald',
-                decisionStatus: isClosed ? 'Closed' : 'Open',
-                decisionStatusType: isClosed ? 'closed' : 'open',
-                decisionRationale: d.decision_rationale,
-                followUpAction: d.follow_up_action || '',
-                actionOwner: d.decider_name || 'Project Owner',
-                dueDate: d.created_at ? new Date(d.created_at).toLocaleDateString('en-GB') : '',
-                lastUpdated: d.created_at ? new Date(d.created_at).toLocaleDateString('en-GB') : 'Recently',
-              };
-            })
-          : [];
+      const mappedDecisions = Array.isArray(liveDecisions)
+        ? liveDecisions.map((d) => {
+            const isClosed = d.decision_type === 'ACCEPT' || d.decision_type === 'REJECT';
+            return {
+              id: `DEC-${d.decision_id}`,
+              decision_id: d.decision_id,
+              advice_id: d.advice_id || null,
+              requirement: d.decision_rationale
+                ? d.decision_rationale.slice(0, 40) + '...'
+                : 'Compliance Decision',
+              citation: 'Binding Governance Decision',
+              advisor: d.decider_name || 'Project Owner',
+              adviceStatus: 'ACCEPTED',
+              adviceStatusType: 'emerald',
+              decisionStatus: isClosed ? 'Closed' : 'Open',
+              decisionStatusType: isClosed ? 'closed' : 'open',
+              decisionRationale: d.decision_rationale,
+              followUpAction: d.follow_up_action || '',
+              actionOwner: d.decider_name || 'Project Owner',
+              dueDate: d.created_at ? new Date(d.created_at).toLocaleDateString('en-GB') : '',
+              lastUpdated: d.created_at ? new Date(d.created_at).toLocaleDateString('en-GB') : 'Recently',
+            };
+          })
+        : [];
 
-        setRecords(mappedDecisions);
+      setRecords(mappedDecisions);
 
-        // Identify accepted advice records that do not yet have a corresponding governance decision
-        const decidedAdviceIds = new Set(mappedDecisions.map((d) => String(d.advice_id || '')));
-        const acceptedAdvice = (Array.isArray(liveAdvice) ? liveAdvice : []).filter((a) => {
-          const st = (a.advice_status || a.display_status || '').toUpperCase();
-          const isAcc = st === 'REVIEWED' || st === 'ACCEPTED';
-          return isAcc && !decidedAdviceIds.has(String(a.advice_id || a.id));
-        });
-        setAcceptedAdvicePendingDecision(acceptedAdvice);
-      } catch (err) {
-        console.warn('[AdviceDecisionsView] Failed to fetch live decisions:', err.message);
+      // Identify accepted advice records that do not yet have a corresponding governance decision
+      const decidedAdviceIds = new Set(mappedDecisions.map((d) => String(d.advice_id || '')));
+      const acceptedAdvice = (Array.isArray(liveAdvice) ? liveAdvice : []).filter((a) => {
+        const st = (a.advice_status || a.display_status || '').toUpperCase();
+        const isAcc = st === 'REVIEWED' || st === 'ACCEPTED';
+        return isAcc && !decidedAdviceIds.has(String(a.advice_id || a.id));
+      });
+      setAcceptedAdvicePendingDecision(acceptedAdvice);
+    } catch (err) {
+      console.warn('[AdviceDecisionsView] Failed to fetch live decisions:', err.message);
+      if (isMountedCheck()) {
+        setRecords([]);
+        setDecisionsError(formatApiErrorMessage(err, 'project decisions'));
       }
     }
-    fetchDecisions();
+  }, [targetProjectId]);
+
+  useEffect(() => {
+    let isMounted = true;
+    fetchDecisions(() => isMounted);
     return () => {
       isMounted = false;
     };
-  }, [targetProjectId, activeProject]);
+  }, [fetchDecisions]);
 
   // Form states for the detail view
   const [formData, setFormData] = useState({
@@ -161,7 +182,7 @@ export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
       setTimeout(() => setToastMsg(null), 3000);
       setSelectedRecord(null);
     } catch (err) {
-      setToastMsg(`Failed to record decision: ${err.message}`);
+      setToastMsg(`Failed to record decision: ${formatApiErrorMessage(err, 'recording decision')}`);
       setTimeout(() => setToastMsg(null), 4000);
     }
   };
@@ -375,7 +396,6 @@ export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
         </div>
       )}
 
-      {/* HEADER SECTION MATCHING media_1791738876275_cf9f871c.png */}
       <div>
         <div className="text-[11px] font-mono tracking-widest text-slate-500 uppercase font-semibold mb-1">
           BUILDER DECISION WORKSPACE
@@ -387,6 +407,22 @@ export default function AdviceDecisionsView({ isDarkMode, activeProject }) {
           Compare advisor inputs, record a reasoned decision, and assign follow-up actions. Advice acceptance and governance decisions are tracked separately.
         </p>
       </div>
+
+      {decisionsError && (
+        <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 animate-fadeIn">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{decisionsError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchDecisions()}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* UAT-DECISION-01: Accepted advice items awaiting a separate governance decision */}
       {acceptedAdvicePendingDecision.length > 0 && (

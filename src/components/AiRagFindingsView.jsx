@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Search,
   Sparkles,
@@ -28,16 +28,180 @@ import {
   compareAdvisorPositions,
   getHumanReviews,
   resolveHumanReview,
+  classifyRagError,
 } from '../services/ragService';
-import { getProjectAdvice } from '../services/advisorService';
+import {
+  getAuthoritativeProjectAdvices,
+  getAuthoritativeProjectMembers,
+  filterAuthorizedProjectAdvices,
+} from '../services/advisorService';
+import { formatApiErrorMessage } from '../services/api';
+
+export function resolveActiveProjectId(activeProject) {
+  const pid = activeProject?.project_id ?? activeProject?.id;
+  if (pid === null || pid === undefined || pid === '' || pid === 'null' || pid === 'undefined') {
+    return null;
+  }
+  return pid;
+}
+
+export function createProjectSwitchResetState() {
+  return {
+    queryResult: null,
+    queryError: null,
+    isQuerying: false,
+    compareResult: null,
+    compareError: null,
+    isComparing: false,
+    humanReviews: [],
+    humanReviewsError: null,
+    selectedReviewForModal: null,
+    resolveNotes: '',
+    projectAdvices: [],
+    projectAdvicesError: null,
+    selectedAdvisor1Id: '',
+    selectedAdvisor2Id: '',
+    evidenceActiveSubTab: 'evidence',
+    expandedChunkId: null,
+    copiedId: null,
+    toastMessage: null,
+  };
+}
+
+export function getGovernanceReviewNotice(queryResult) {
+  if (!queryResult) return null;
+  const isInsufficient =
+    ['INSUFFICIENT_EVIDENCE', 'INSUFFICIENT_RETRIEVED_EVIDENCE', 'CONFLICTING_EVIDENCE', 'GAP_DETECTED'].includes(queryResult.status) ||
+    !queryResult.grounded ||
+    !Array.isArray(queryResult.retrieved_evidence) ||
+    queryResult.retrieved_evidence.length === 0;
+  const requiresReview = Boolean(queryResult.metadata?.requires_human_review);
+
+  if (!isInsufficient && !requiresReview) {
+    return null;
+  }
+
+  if (!isInsufficient && queryResult.status === 'GROUNDED' && requiresReview) {
+    return {
+      variant: 'UNAPPROVED_GROUNDED',
+      title: 'Evidence retrieved from unapproved / project documents — queued for Compliance SME verification',
+      message:
+        'Source evidence was retrieved from project or candidate records without qualified Compliance SME sign-off (approved_evidence_count = 0). Automated synthesis remains restricted until human verification is completed.',
+    };
+  }
+
+  return {
+    variant: 'INSUFFICIENT_EVIDENCE',
+    title: 'Insufficient approved evidence — query automatically routed to human compliance verification',
+    message:
+      'Per regulatory governance protocols, automated synthesis is restricted when source evidence has not received qualified human sign-off. This query has been entered into the Compliance Verification Queue.',
+  };
+}
+
+function getReviewIdentifier(rev) {
+  return rev?.conflict_gap_id ?? rev?.review_id ?? rev?.id ?? null;
+}
+
+function getReviewFields(rev, idx = 0) {
+  const id = getReviewIdentifier(rev);
+  return {
+    key: id ?? idx,
+    displayId: id ? (typeof id === 'number' ? `REV-${id}` : String(id)) : `REV-${idx + 1}`,
+    status: rev?.review_status || rev?.source_status || rev?.status || 'OPEN',
+    summary:
+      rev?.title ||
+      rev?.query ||
+      rev?.question ||
+      rev?.query_text ||
+      rev?.summary ||
+      'Unverified Query Evidence',
+    detail: rev?.description || rev?.reason || '',
+  };
+}
+
+export function getRagHealthBannerMeta(healthStatus) {
+  if (!healthStatus || healthStatus.isOnline) return null;
+  if (
+    healthStatus.gatewayOnline === false ||
+    healthStatus.errorCategory === 'NETWORK_ERROR' ||
+    healthStatus.errorCategory === 'TIMEOUT_ERROR'
+  ) {
+    return {
+      pillText: 'Gateway Offline (Port 8000)',
+      title: 'Backend API Gateway Unreachable (Port 8000)',
+      message:
+        healthStatus.error ||
+        'Unable to reach the backend API server (port 8000). Verify the backend service is running and try again.',
+    };
+  }
+  if (healthStatus.errorCategory === 'AUTH_REQUIRED') {
+    return {
+      pillText: 'Authentication Required (401)',
+      title: healthStatus.errorTitle || 'Authentication Required',
+      message:
+        healthStatus.error ||
+        'Your session has expired or you are not signed in. Please sign in and retry.',
+    };
+  }
+  return {
+    pillText: 'Service Unavailable (Port 8001 / 503)',
+    title: 'AI / RAG Microservice Unavailable (Port 8001 / HTTP 503)',
+    message:
+      'The AI microservice at port 8001 is currently offline or unreachable via Gateway. Live regulatory retrieval and advisor comparisons are unavailable until the service is restored; no synthetic or cached compliance conclusions are shown.',
+  };
+}
+
+function isItemMetadataOmitted(item) {
+  return item?.approval_state === 'METADATA_OMITTED' || item?.is_approved_for_rag == null;
+}
+
+export function RagErrorAlert({ error, onRetry, retryLabel = 'Retry Request' }) {
+  if (!error) return null;
+  const title = typeof error === 'object' ? error.title : 'RAG Operation Failed';
+  const message = typeof error === 'object' ? error.message : String(error);
+  const category = typeof error === 'object' ? error.category : null;
+  const retryable = typeof error === 'object' ? error.retryable : false;
+
+  return (
+    <div
+      role="alert"
+      className="rounded-xl border border-rose-900/80 bg-rose-950/30 p-4 text-xs sm:text-sm text-rose-200 flex items-start justify-between gap-3 animate-fadeIn"
+    >
+      <div className="flex items-start gap-3">
+        <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <p className="font-bold text-rose-300">{title}</p>
+            {category && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-900/60 text-rose-200 border border-rose-700/60">
+                {category}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-rose-200/90 leading-relaxed">{message}</p>
+        </div>
+      </div>
+      {retryable && typeof onRetry === 'function' && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="px-3 py-1.5 rounded-lg border border-rose-700/70 bg-rose-900/40 hover:bg-rose-900/70 text-rose-100 text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+        >
+          {retryLabel}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default function AiRagFindingsView({
   isDarkMode = true,
   activeProject,
   onNavigateTab,
+  initialTabMode = 'query',
 }) {
   // Tab state: 'query' (Regulatory Query Workspace) | 'compare' (Advisor Advice Comparison)
-  const [activeTabMode, setActiveTabMode] = useState('query');
+  const [activeTabMode, setActiveTabMode] = useState(initialTabMode);
 
   // Backend Health state
   const [healthStatus, setHealthStatus] = useState({ isOnline: true, status: 'CHECKING' });
@@ -52,13 +216,16 @@ export default function AiRagFindingsView({
   const [queryError, setQueryError] = useState(null);
   const [evidenceActiveSubTab, setEvidenceActiveSubTab] = useState('evidence'); // 'evidence' | 'citations' | 'provenance' | 'conflicts' | 'gaps'
 
-  // Advisor Comparison States
+  // Advisor Comparison States (C-2: strictly driven by active project's authoritative backend advice records)
   const [isComparing, setIsComparing] = useState(false);
   const [compareResult, setCompareResult] = useState(null);
+  const [compareError, setCompareError] = useState(null);
   const [compareTopic, setCompareTopic] = useState('Timing of Customer Due Diligence Verification');
-  const [projectAdviceOptions, setProjectAdviceOptions] = useState([]);
-  const [compareAdvice1Id, setCompareAdvice1Id] = useState('');
-  const [compareAdvice2Id, setCompareAdvice2Id] = useState('');
+  const [projectAdvices, setProjectAdvices] = useState([]);
+  const [isLoadingAdvices, setIsLoadingAdvices] = useState(false);
+  const [projectAdvicesError, setProjectAdvicesError] = useState(null);
+  const [selectedAdvisor1Id, setSelectedAdvisor1Id] = useState('');
+  const [selectedAdvisor2Id, setSelectedAdvisor2Id] = useState('');
   const [copiedId, setCopiedId] = useState(null);
   const [expandedChunkId, setExpandedChunkId] = useState(null);
 
@@ -72,65 +239,120 @@ export default function AiRagFindingsView({
   const [isSubmittingResolve, setIsSubmittingResolve] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
 
-  const getReviewId = (rev) => rev?.conflict_gap_id || rev?.review_id || rev?.id;
-  const getReviewStatus = (rev) =>
-    rev?.review_status || rev?.source_status || rev?.status || 'PENDING_VERIFICATION';
-  const getReviewTitle = (rev) =>
-    rev?.query || rev?.title || rev?.question || rev?.query_text || rev?.summary || 'Unverified Query Evidence';
-  const getReviewReason = (rev) => rev?.reason || rev?.description || '';
-
-  const targetProjectId = activeProject?.project_id || activeProject?.id || null;
-  const targetProjectBadge = activeProject?.project_code || activeProject?.id || (targetProjectId ? `PRJ-${targetProjectId}` : 'Public Scope');
-  const targetProjectName = activeProject?.name || activeProject?.project_name || 'Global Regulatory Workspace';
+  const targetProjectId = resolveActiveProjectId(activeProject);
+  const targetProjectName =
+    activeProject?.name ||
+    activeProject?.project_name ||
+    (targetProjectId ? `Project ${targetProjectId}` : 'Public Regulatory Workspace');
   const targetJurisdiction = activeProject?.jurisdiction || 'United Kingdom - FCA';
   const targetRegulatoryArea = activeProject?.type || 'AML / CTF & MLR 2017';
 
-  // 1. Initial health check, HRQ, and project advice load on mount
+  // Generation counter prevents stale async responses from an old project from overwriting a new project's view (S-5)
+  const projectGenerationRef = useRef(0);
+
+  // 1. Reset stale project state synchronously on project switch (S-5) and load authoritative project data
   useEffect(() => {
     let isMounted = true;
+    projectGenerationRef.current += 1;
+    const activeGen = projectGenerationRef.current;
+    const reset = createProjectSwitchResetState();
+
+    setQueryResult(reset.queryResult);
+    setQueryError(reset.queryError);
+    setIsQuerying(reset.isQuerying);
+    setCompareResult(reset.compareResult);
+    setCompareError(reset.compareError);
+    setIsComparing(reset.isComparing);
+    setHumanReviews(reset.humanReviews);
+    setHumanReviewsError(reset.humanReviewsError);
+    setSelectedReviewForModal(reset.selectedReviewForModal);
+    setResolveNotes(reset.resolveNotes);
+    setProjectAdvices(reset.projectAdvices);
+    setProjectAdvicesError(reset.projectAdvicesError);
+    setSelectedAdvisor1Id(reset.selectedAdvisor1Id);
+    setSelectedAdvisor2Id(reset.selectedAdvisor2Id);
+    setEvidenceActiveSubTab(reset.evidenceActiveSubTab);
+    setExpandedChunkId(reset.expandedChunkId);
+    setCopiedId(reset.copiedId);
+    setToastMessage(reset.toastMessage);
+    if (!targetProjectId) {
+      setUseTenantScope(false);
+    }
+
     async function init() {
       try {
         const health = await checkRAGHealth();
-        if (isMounted) setHealthStatus(health);
-      } catch (e) {}
+        if (isMounted && projectGenerationRef.current === activeGen) {
+          setHealthStatus(health);
+        }
+      } catch {}
 
       if (!targetProjectId) {
-        if (isMounted) {
-          setHumanReviews([]);
-          setHumanReviewsError(null);
-          setProjectAdviceOptions([]);
-          setCompareAdvice1Id('');
-          setCompareAdvice2Id('');
+        try {
+          const pubReviews = await getHumanReviews(null, { publicOnly: true, throwOnError: true });
+          if (isMounted && projectGenerationRef.current === activeGen) {
+            setHumanReviews(Array.isArray(pubReviews) ? pubReviews : []);
+            setHumanReviewsError(null);
+          }
+        } catch (err) {
+          if (isMounted && projectGenerationRef.current === activeGen) {
+            setHumanReviews([]);
+            setHumanReviewsError(classifyRagError(err).message);
+          }
+        }
+        if (isMounted && projectGenerationRef.current === activeGen) {
+          setIsLoadingAdvices(false);
         }
         return;
       }
 
-      // Fetch pending human reviews (DEF-27)
+      setIsLoadingAdvices(true);
       try {
-        const reviews = await getHumanReviews(targetProjectId);
-        if (isMounted) {
-          setHumanReviews(Array.isArray(reviews) ? reviews : []);
-          setHumanReviewsError(null);
-        }
-      } catch (e) {
-        if (isMounted) {
-          setHumanReviews([]);
-          setHumanReviewsError(e?.message || 'Unable to load Human Review Queue.');
-        }
-      }
+        const [reviewsResult, advicesResult, membersResult] = await Promise.allSettled([
+          getHumanReviews(targetProjectId, { throwOnError: true }),
+          getAuthoritativeProjectAdvices(targetProjectId),
+          getAuthoritativeProjectMembers(targetProjectId),
+        ]);
 
-      // Load project advice items for comparison selector
-      try {
-        const adviceList = await getProjectAdvice(targetProjectId);
-        if (isMounted && Array.isArray(adviceList)) {
-          setProjectAdviceOptions(adviceList);
-          const firstId = adviceList[0]?.advice_id ?? adviceList[0]?.id ?? '';
-          const secondId = adviceList[1]?.advice_id ?? adviceList[1]?.id ?? '';
-          setCompareAdvice1Id(firstId ? String(firstId) : '');
-          setCompareAdvice2Id(secondId ? String(secondId) : '');
+        if (!isMounted || projectGenerationRef.current !== activeGen) return;
+
+        if (reviewsResult.status === 'fulfilled') {
+          setHumanReviews(Array.isArray(reviewsResult.value) ? reviewsResult.value : []);
+          setHumanReviewsError(null);
+        } else {
+          setHumanReviews([]);
+          setHumanReviewsError(classifyRagError(reviewsResult.reason).message);
         }
-      } catch (e) {
-        if (isMounted) setProjectAdviceOptions([]);
+
+        if (advicesResult.status === 'fulfilled') {
+          const members = membersResult.status === 'fulfilled' ? membersResult.value : [];
+          if (membersResult.status === 'rejected') {
+            setProjectAdvices([]);
+            setProjectAdvicesError(classifyRagError(membersResult.reason));
+          } else {
+            const authorized = filterAuthorizedProjectAdvices(
+              advicesResult.value,
+              activeProject || targetProjectId,
+              members
+            );
+            setProjectAdvices(authorized);
+            setProjectAdvicesError(null);
+            if (authorized.length >= 2) {
+              setSelectedAdvisor1Id(String(authorized[0].advice_id));
+              setSelectedAdvisor2Id(String(authorized[1].advice_id));
+            } else if (authorized.length === 1) {
+              setSelectedAdvisor1Id(String(authorized[0].advice_id));
+              setSelectedAdvisor2Id('');
+            }
+          }
+        } else {
+          setProjectAdvices([]);
+          setProjectAdvicesError(classifyRagError(advicesResult.reason));
+        }
+      } finally {
+        if (isMounted && projectGenerationRef.current === activeGen) {
+          setIsLoadingAdvices(false);
+        }
       }
     }
 
@@ -138,24 +360,28 @@ export default function AiRagFindingsView({
     return () => {
       isMounted = false;
     };
-  }, [activeProject, targetProjectId]);
+  }, [targetProjectId]);
 
   const refreshHumanReviews = async () => {
-    if (!targetProjectId) {
-      setHumanReviews([]);
-      setHumanReviewsError(null);
-      return;
-    }
+    const requestGen = projectGenerationRef.current;
     setIsLoadingReviews(true);
     setHumanReviewsError(null);
     try {
-      const reviews = await getHumanReviews(targetProjectId);
-      setHumanReviews(Array.isArray(reviews) ? reviews : []);
+      const reviews = targetProjectId
+        ? await getHumanReviews(targetProjectId, { throwOnError: true })
+        : await getHumanReviews(null, { publicOnly: true, throwOnError: true });
+      if (projectGenerationRef.current === requestGen) {
+        setHumanReviews(Array.isArray(reviews) ? reviews : []);
+      }
     } catch (e) {
       console.warn('Failed to refresh human reviews', e);
-      setHumanReviewsError(e?.message || 'Failed to load Human Review Queue.');
+      if (projectGenerationRef.current === requestGen) {
+        setHumanReviewsError(classifyRagError(e).message);
+      }
     } finally {
-      setIsLoadingReviews(false);
+      if (projectGenerationRef.current === requestGen) {
+        setIsLoadingReviews(false);
+      }
     }
   };
 
@@ -170,111 +396,24 @@ export default function AiRagFindingsView({
     if (!selectedReviewForModal || isSubmittingResolve) return;
     setIsSubmittingResolve(true);
     try {
-      const reviewId = getReviewId(selectedReviewForModal);
-      const pid = targetProjectId || selectedReviewForModal.project_id;
+      const reviewId = getReviewIdentifier(selectedReviewForModal);
+      const isPublicHrq =
+        !selectedReviewForModal.project_id &&
+        String(reviewId || '').toUpperCase().startsWith('HRQ-');
+      const pid = isPublicHrq ? null : (selectedReviewForModal.project_id ?? targetProjectId);
       await resolveHumanReview(pid, reviewId, resolveDecision, resolveNotes);
       setToastMessage({ type: 'success', text: `Review ${reviewId} updated (${resolveDecision}).` });
       setSelectedReviewForModal(null);
       await refreshHumanReviews();
     } catch (err) {
-      setToastMessage({ type: 'error', text: err.message || 'Failed to resolve review' });
+      setToastMessage({ type: 'error', text: formatApiErrorMessage(err, 'Failed to resolve review') });
     } finally {
       setIsSubmittingResolve(false);
       setTimeout(() => setToastMessage(null), 4000);
     }
   };
 
-  // Copy helper
-  const handleCopy = (text, id) => {
-    if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2500);
-  };
-
-  // Submit Query Handler
-  const handleQuerySubmit = async (e) => {
-    if (e) e.preventDefault();
-    if (!queryInput.trim() || isQuerying) return;
-
-    setIsQuerying(true);
-    setQueryError(null);
-    try {
-      const scopedProjectId = useTenantScope && targetProjectId ? targetProjectId : null;
-      const res = await submitRegulatoryQuery({
-        project_id: scopedProjectId,
-        query: queryInput.trim(),
-        scope: scopedProjectId ? 'tenant_only' : 'public',
-      });
-      setQueryResult(res);
-      const isGroundedStatus =
-        res?.status === 'GROUNDED' ||
-        res?.status === 'SUCCESS' ||
-        (res?.status === 'CONFLICT_DETECTED' && res?.grounded);
-      if (targetProjectId && (res?.metadata?.requires_human_review || !isGroundedStatus)) {
-        await refreshHumanReviews();
-      }
-    } catch (err) {
-      setQueryError(err.message || 'Regulatory query failed. Please verify connection.');
-    } finally {
-      setIsQuerying(false);
-    }
-  };
-
-  // Run Advisor Comparison Handler
-  const handleCompareSubmit = async () => {
-    if (isComparing) return;
-    if (!compareAdvice1Id || !compareAdvice2Id || String(compareAdvice1Id) === String(compareAdvice2Id)) {
-      setToastMessage({
-        type: 'error',
-        text: 'Select two distinct advisor advice submissions from this project to compare.',
-      });
-      setTimeout(() => setToastMessage(null), 4000);
-      return;
-    }
-
-    setIsComparing(true);
-    setCompareResult(null);
-    try {
-      const adv1 = projectAdviceOptions.find(
-        (a) => String(a.advice_id ?? a.id) === String(compareAdvice1Id)
-      );
-      const adv2 = projectAdviceOptions.find(
-        (a) => String(a.advice_id ?? a.id) === String(compareAdvice2Id)
-      );
-      const cmp = await compareAdvisorPositions({
-        project_id: targetProjectId,
-        topic: compareTopic,
-        advisor_1_id: String(compareAdvice1Id),
-        advisor_2_id: String(compareAdvice2Id),
-        advisor_1_name: adv1?.advisor_name || '',
-        advice_1_text: adv1?.advice_text || '',
-        advisor_2_name: adv2?.advisor_name || '',
-        advice_2_text: adv2?.advice_text || '',
-      });
-      setCompareResult(cmp);
-    } catch (err) {
-      console.warn('[AiRagFindingsView] Comparison error:', err);
-      setToastMessage({ type: 'error', text: `Comparison failed: ${err.message || 'RAG service unavailable'}` });
-      setTimeout(() => setToastMessage(null), 4000);
-    } finally {
-      setIsComparing(false);
-    }
-  };
-
   const renderHumanReviewList = (compact = false) => {
-    if (!targetProjectId) {
-      return (
-        <div className="text-center py-8 text-slate-500 text-xs sm:text-sm bg-[#121214] rounded-xl border border-slate-800/60 p-6">
-          <ShieldAlert className="w-8 h-8 text-amber-500/60 mx-auto mb-2" />
-          <p className="font-semibold text-slate-300">No Active Project Selected</p>
-          <p className="text-slate-500 text-xs mt-1">
-            Select or create a project to inspect project-scoped Human Review Queue tasks.
-          </p>
-        </div>
-      );
-    }
-
     if (humanReviewsError) {
       return (
         <div className="p-4 rounded-xl border border-rose-800/80 bg-rose-950/30 text-rose-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -319,13 +458,11 @@ export default function AiRagFindingsView({
     return (
       <div className="space-y-3">
         {humanReviews.map((rev, idx) => {
-          const revId = getReviewId(rev) || `REV-${idx + 1}`;
-          const revStatus = getReviewStatus(rev);
-          const revTitle = getReviewTitle(rev);
-          const revReason = getReviewReason(rev);
+          const rf = getReviewFields(rev, idx);
+          const occurrenceCount = Number(rev?.occurrence_count || 0);
           return (
             <div
-              key={revId || idx}
+              key={rf.key}
               className={`${
                 compact ? 'p-4' : 'p-4 sm:p-5'
               } rounded-xl border border-slate-800 bg-[#121214] flex flex-col md:flex-row md:items-center justify-between gap-4 hover:border-slate-700 transition-colors`}
@@ -333,17 +470,17 @@ export default function AiRagFindingsView({
               <div className="space-y-1.5 text-left flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20 font-bold uppercase">
-                    {revStatus}
+                    {rf.status}
                   </span>
-                  <span className="text-xs font-mono text-slate-400 font-bold">{revId}</span>
+                  <span className="text-xs font-mono text-slate-400 font-bold">{rf.displayId}</span>
                   {(rev.project_id || targetProjectId) && (
                     <span className="text-[10px] font-mono text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded border border-slate-700">
                       {rev.project_id || targetProjectId}
                     </span>
                   )}
-                  {rev.occurrence_count > 1 && (
+                  {occurrenceCount > 1 && (
                     <span className="text-[10px] font-mono text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded">
-                      x{rev.occurrence_count}
+                      x{occurrenceCount}
                     </span>
                   )}
                   {rev.created_at && (
@@ -353,14 +490,14 @@ export default function AiRagFindingsView({
                   )}
                 </div>
 
-                <p className="text-sm font-semibold text-slate-100 leading-snug">{revTitle}</p>
+                <p className="text-sm font-semibold text-slate-100 leading-snug">{rf.summary}</p>
 
-                {revReason && (
+                {rf.detail && (
                   <p className="text-xs text-slate-400">
                     <strong className="text-slate-300">
                       {compact ? 'Routing Reason:' : 'Routing Trigger:'}
                     </strong>{' '}
-                    {revReason}
+                    {rf.detail}
                   </p>
                 )}
               </div>
@@ -381,6 +518,137 @@ export default function AiRagFindingsView({
         })}
       </div>
     );
+  };
+
+  // Copy helper
+  const handleCopy = (text, id) => {
+    if (!text) return;
+    navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 2500);
+  };
+
+  // Submit Query Handler (C-1 & S-5 race-safe)
+  const handleQuerySubmit = async (e) => {
+    if (e) e.preventDefault();
+    if (!queryInput.trim() || isQuerying) return;
+
+    const requestGen = projectGenerationRef.current;
+    if (useTenantScope && !targetProjectId) {
+      setQueryResult(null);
+      setQueryError(
+        classifyRagError({
+          status: 422,
+          message: 'Select an active authorized project before running a tenant-scoped query.',
+        })
+      );
+      return;
+    }
+
+    setIsQuerying(true);
+    setQueryError(null);
+    setQueryResult(null);
+    try {
+      const res = await submitRegulatoryQuery({
+        project_id: useTenantScope ? targetProjectId : null,
+        query: queryInput.trim(),
+        scope: useTenantScope ? 'tenant_only' : 'public_only',
+      });
+      if (projectGenerationRef.current === requestGen) {
+        setQueryResult(res);
+        if (
+          res?.human_review_task ||
+          res?.metadata?.requires_human_review ||
+          (res?.status && res.status !== 'GROUNDED')
+        ) {
+          refreshHumanReviews();
+        }
+      }
+    } catch (err) {
+      if (projectGenerationRef.current === requestGen) {
+        setQueryResult(null);
+        setQueryError(classifyRagError(err));
+      }
+    } finally {
+      if (projectGenerationRef.current === requestGen) {
+        setIsQuerying(false);
+      }
+    }
+  };
+
+  // Run Advisor Comparison Handler (C-2: validates project-specific backend advisors & rejects invalid pairs)
+  const handleCompareSubmit = async () => {
+    if (isComparing) return;
+    const requestGen = projectGenerationRef.current;
+
+    if (!targetProjectId) {
+      setCompareResult(null);
+      setCompareError(
+        classifyRagError({
+          status: 422,
+          code: 'PROJECT_REQUIRED',
+          message: 'An authorized active project is required before comparing advisor positions.',
+        })
+      );
+      return;
+    }
+
+    if (projectAdvicesError) {
+      setCompareResult(null);
+      setCompareError(projectAdvicesError);
+      return;
+    }
+
+    if (projectAdvices.length < 2) {
+      setCompareResult(null);
+      setCompareError({
+        category: 'INSUFFICIENT_PROJECT_ADVICES',
+        status: 422,
+        title: 'Insufficient Advisor Advice Records',
+        message: 'At least two backend-persisted advisor opinions in this project are required for comparison.',
+        retryable: false,
+        requiresAuth: false,
+        requiresRefresh: false,
+      });
+      return;
+    }
+
+    setIsComparing(true);
+    setCompareError(null);
+    setCompareResult(null);
+    try {
+      const cmp = await compareAdvisorPositions({
+        project_id: targetProjectId,
+        topic: compareTopic,
+        advisor_1_id: selectedAdvisor1Id,
+        advisor_2_id: selectedAdvisor2Id,
+        valid_advice_ids: projectAdvices.map((a) => a.advice_id),
+      });
+      if (projectGenerationRef.current === requestGen) {
+        setCompareResult(cmp);
+      }
+    } catch (err) {
+      if (projectGenerationRef.current === requestGen) {
+        setCompareResult(null);
+        setCompareError(classifyRagError(err));
+      }
+    } finally {
+      if (projectGenerationRef.current === requestGen) {
+        setIsComparing(false);
+      }
+    }
+  };
+
+  const ragHealthBanner = getRagHealthBannerMeta(healthStatus);
+
+  const handleRetryRagHealth = async () => {
+    try {
+      const health = await checkRAGHealth();
+      setHealthStatus(health);
+      if (health.isOnline) {
+        refreshHumanReviews();
+      }
+    } catch {}
   };
 
   return (
@@ -405,7 +673,7 @@ export default function AiRagFindingsView({
                   healthStatus.isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
                 }`}
               />
-              <span>{healthStatus.isOnline ? 'RAG Engine Active' : 'Service Unavailable (Port 8001 / 503)'}</span>
+              <span>{healthStatus.isOnline ? 'RAG Engine Active' : (ragHealthBanner?.pillText || 'Service Unavailable')}</span>
             </span>
           </div>
 
@@ -426,7 +694,7 @@ export default function AiRagFindingsView({
           <div className="text-sm font-bold text-white flex items-center gap-2 mt-0.5">
             <span>{targetProjectName}</span>
             <span className="text-xs font-mono px-1.5 py-0.5 rounded bg-slate-800 text-amber-400 border border-slate-700">
-              {targetProjectBadge}
+              {targetProjectId || 'Public Corpus'}
             </span>
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 font-medium">
@@ -435,18 +703,27 @@ export default function AiRagFindingsView({
         </div>
       </div>
 
-      {/* RAG Service Unavailable Diagnostic Banner */}
-      {!healthStatus.isOnline && (
-        <div className="p-4 rounded-xl border border-rose-800/80 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-start gap-3 animate-fadeIn">
-          <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <p className="font-bold text-rose-300">
-              AI / RAG Microservice Unavailable (Port 8001 / HTTP 503)
-            </p>
-            <p className="text-slate-300 text-xs leading-relaxed">
-              The AI microservice at port 8001 is currently offline or unreachable via Gateway. Retrieval queries and live comparisons will fall back to local cached evidence until the service is restored.
-            </p>
+      {/* RAG / Gateway Service Unavailable Diagnostic Banner */}
+      {ragHealthBanner && (
+        <div className="p-4 rounded-xl border border-rose-800/80 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold text-rose-300">
+                {ragHealthBanner.title}
+              </p>
+              <p className="text-slate-300 text-xs leading-relaxed">
+                {ragHealthBanner.message}
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={handleRetryRagHealth}
+            className="px-3 py-1.5 rounded-lg border border-rose-700/70 bg-rose-900/40 hover:bg-rose-900/70 text-rose-100 text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -468,9 +745,7 @@ export default function AiRagFindingsView({
 
           <button
             type="button"
-            onClick={() => {
-              setActiveTabMode('compare');
-            }}
+            onClick={() => setActiveTabMode('compare')}
             className={`px-5 py-3 text-xs sm:text-sm font-bold flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${
               activeTabMode === 'compare'
                 ? 'border-amber-500 text-amber-400 bg-amber-500/5'
@@ -542,18 +817,18 @@ export default function AiRagFindingsView({
                   onClick={() => targetProjectId && setUseTenantScope(true)}
                   className={`px-3 py-1.5 rounded-md transition-colors ${
                     !targetProjectId
-                      ? 'opacity-40 cursor-not-allowed text-slate-500'
+                      ? 'text-slate-600 cursor-not-allowed opacity-60'
                       : useTenantScope
                       ? 'bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30 cursor-pointer'
                       : 'text-slate-400 hover:text-slate-200 cursor-pointer'
                   }`}
                   title={
                     targetProjectId
-                      ? `Scope strictly to active tenant project ${targetProjectBadge}`
-                      : 'Select a project to query private tenant documents'
+                      ? `Scope strictly to active tenant project ${targetProjectId}`
+                      : 'Select an active authorized project to enable tenant-scoped queries'
                   }
                 >
-                  Tenant Project ({targetProjectId ? targetProjectBadge : 'None selected'})
+                  Tenant Project ({targetProjectId || 'None'})
                 </button>
               </div>
             </div>
@@ -593,8 +868,8 @@ export default function AiRagFindingsView({
               {/* Submit Action */}
               <div className="flex items-center justify-between pt-2">
                 <div className="text-[11px] text-slate-500 font-mono">
-                  {useTenantScope && targetProjectId ? (
-                    <span>Scoping query to tenant ID: <strong className="text-amber-400">{targetProjectBadge}</strong></span>
+                  {useTenantScope ? (
+                    <span>Scoping query to tenant ID: <strong className="text-amber-400">{targetProjectId}</strong></span>
                   ) : (
                     <span>Scoping query to: <strong className="text-emerald-400">Public Regulatory Knowledge Base</strong></span>
                   )}
@@ -622,15 +897,7 @@ export default function AiRagFindingsView({
           </div>
 
           {/* QUERY ERROR NOTIFICATION */}
-          {queryError && (
-            <div className="rounded-xl border border-rose-900/80 bg-rose-950/30 p-4 text-xs sm:text-sm text-rose-300 flex items-start gap-3">
-              <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-bold">Query Execution Warning</p>
-                <p className="mt-0.5 opacity-90">{queryError}</p>
-              </div>
-            </div>
-          )}
+          <RagErrorAlert error={queryError} onRetry={() => handleQuerySubmit()} retryLabel="Retry Query" />
 
           {/* QUERY IN PROGRESS LOADING */}
           {isQuerying && (
@@ -665,18 +932,22 @@ export default function AiRagFindingsView({
                       RESULT STATUS:
                     </span>
 
-                    {/* STATUS BADGE - Supports both AI/RAG statuses (GROUNDED) and Gateway mappings (SUCCESS, CONFLICT_DETECTED) */}
-                    {(queryResult.status === 'GROUNDED' || queryResult.status === 'SUCCESS') && queryResult.grounded && (
+                    {/* STATUS BADGE - Preserves real backend status without spoofing */}
+                    {(queryResult.status === 'GROUNDED' || queryResult.status === 'CONFLICTING_EVIDENCE') && queryResult.grounded && (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-emerald-800/80 bg-emerald-950/60 text-emerald-400">
                         <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                        <span>Evidence retrieved ({queryResult.status})</span>
+                        <span>
+                          {queryResult.status === 'CONFLICTING_EVIDENCE'
+                            ? 'Conflicting evidence retrieved (GROUNDED)'
+                            : 'Evidence retrieved (GROUNDED)'}
+                        </span>
                       </span>
                     )}
 
-                    {queryResult.status === 'CONFLICT_DETECTED' && queryResult.grounded && (
+                    {queryResult.status === 'NEEDS_HUMAN_REVIEW' && (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-amber-800/80 bg-amber-950/60 text-amber-300">
                         <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                        <span>Grounded — Regulatory overlaps detected</span>
+                        <span>Human verification required</span>
                       </span>
                     )}
 
@@ -725,8 +996,6 @@ export default function AiRagFindingsView({
                     {queryResult.status &&
                       ![
                         'GROUNDED',
-                        'SUCCESS',
-                        'CONFLICT_DETECTED',
                         'INSUFFICIENT_EVIDENCE',
                         'OUT_OF_SCOPE',
                         'UNAPPROVED_EVIDENCE',
@@ -760,16 +1029,7 @@ export default function AiRagFindingsView({
                 </div>
 
                 {/* Grounding & Low-Confidence / Routing Notice */}
-                {(queryResult.metadata?.requires_human_review ||
-                  !queryResult.grounded ||
-                  [
-                    'INSUFFICIENT_EVIDENCE',
-                    'INSUFFICIENT_RETRIEVED_EVIDENCE',
-                    'GAP_DETECTED',
-                    'UNAPPROVED_EVIDENCE',
-                    'CONFLICTING_EVIDENCE',
-                    'OUT_OF_SCOPE',
-                  ].includes(queryResult.status)) && (
+                {(queryResult.status !== 'GROUNDED' || !queryResult.grounded) && (
                   <div className="p-3.5 rounded-xl border border-amber-800/60 bg-amber-950/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fadeIn">
                     <div className="flex items-center gap-2.5">
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -833,20 +1093,23 @@ export default function AiRagFindingsView({
                 </div>
 
                 {/* DEF-27: PROMINENT AMBER WARNING CARD FOR UNAPPROVED / INSUFFICIENT EVIDENCE */}
-                {(['INSUFFICIENT_EVIDENCE', 'INSUFFICIENT_RETRIEVED_EVIDENCE', 'CONFLICTING_EVIDENCE', 'GAP_DETECTED'].includes(queryResult.status) ||
-                  queryResult.metadata?.requires_human_review) && (
-                  <div className="rounded-xl border border-amber-500/80 bg-amber-950/40 p-5 text-amber-200 flex items-start gap-3 shadow-lg">
-                    <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <p className="font-bold text-amber-300 text-sm">
-                        Insufficient approved evidence — query automatically routed to human compliance verification
-                      </p>
-                      <p className="text-xs text-amber-200/90 leading-relaxed font-normal">
-                        Per regulatory governance protocols, automated synthesis is restricted when source evidence has not received qualified human sign-off. This query has been entered into the Compliance Verification Queue.
-                      </p>
+                {(() => {
+                  const reviewNotice = getGovernanceReviewNotice(queryResult);
+                  if (!reviewNotice) return null;
+                  return (
+                    <div className="rounded-xl border border-amber-500/80 bg-amber-950/40 p-5 text-amber-200 flex items-start gap-3 shadow-lg">
+                      <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-bold text-amber-300 text-sm">
+                          {reviewNotice.title}
+                        </p>
+                        <p className="text-xs text-amber-200/90 leading-relaxed font-normal">
+                          {reviewNotice.message}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* MAIN SYNTHESIZED ANSWER OR EVIDENCE GAP PANEL */}
@@ -951,12 +1214,26 @@ export default function AiRagFindingsView({
                                 </div>
                               </div>
 
-                              {/* Approval Status Badge (Section 6: is_approved_for_rag rule) */}
-                              <div>
-                                {chunk.is_approved_for_rag ? (
+                              {/* Corpus & Approval Status Badges (Section 6: is_approved_for_rag + corpus separation) */}
+                              <div className="flex flex-wrap items-center gap-2">
+                                {(chunk.corpus_source === 'TENANT_PRIVATE' || chunk.project_id) ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border border-indigo-700/80 bg-indigo-950/60 text-indigo-300">
+                                    <span>TENANT_PRIVATE</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border border-slate-700 bg-slate-900 text-slate-300">
+                                    <span>PUBLIC_SHARED</span>
+                                  </span>
+                                )}
+                                {chunk.is_approved_for_rag === true ? (
                                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-emerald-800/80 bg-emerald-950/60 text-emerald-400">
                                     <CheckCircle2 className="w-3.5 h-3.5" />
                                     <span>Approved for RAG</span>
+                                  </span>
+                                ) : isItemMetadataOmitted(chunk) ? (
+                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-amber-800/80 bg-amber-950/40 text-amber-300">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                                    <span>Pending verification (approval metadata omitted)</span>
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-amber-800/80 bg-amber-950/40 text-amber-300">
@@ -969,7 +1246,7 @@ export default function AiRagFindingsView({
 
                             {/* Excerpt Text */}
                             <div className="p-4 rounded-lg bg-[#0c0e12] border border-slate-800/80 text-xs sm:text-sm text-slate-200 leading-relaxed font-mono">
-                              "{chunk.text}"
+                              "{chunk.text || chunk.content}"
                             </div>
 
                             {/* Metadata & Traceability Row */}
@@ -989,21 +1266,15 @@ export default function AiRagFindingsView({
                                   SOURCE: <strong>{chunk.source_id}</strong>
                                 </span>
 
-                                {chunk.corpus_source && (
-                                  <span
-                                    className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
-                                      chunk.corpus_source === 'TENANT_PRIVATE'
-                                        ? 'border-amber-700/70 bg-amber-950/50 text-amber-300'
-                                        : 'border-sky-800/70 bg-sky-950/50 text-sky-300'
-                                    }`}
-                                  >
-                                    {chunk.corpus_source}
+                                {chunk.project_id && (
+                                  <span className="font-mono text-indigo-300 text-[11px]">
+                                    PROJECT: <strong>{chunk.project_id}</strong>
                                   </span>
                                 )}
 
-                                {(chunk.tenant_id || chunk.project_id) && (
-                                  <span className="font-mono text-slate-400 text-[11px]">
-                                    SCOPE: <strong>{chunk.project_id || chunk.tenant_id}</strong>
+                                {chunk.tenant_id && (
+                                  <span className="font-mono text-indigo-300 text-[11px]">
+                                    TENANT: <strong>{chunk.tenant_id}</strong>
                                   </span>
                                 )}
                               </div>
@@ -1051,7 +1322,11 @@ export default function AiRagFindingsView({
 
                             <div className="flex items-center gap-3 shrink-0">
                               <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-amber-950/40 border border-amber-800/60 text-amber-300">
-                                {cit.is_approved_for_rag ? 'Approved' : 'Pending SME Review'}
+                                {cit.is_approved_for_rag === true
+                                  ? 'Approved'
+                                  : isItemMetadataOmitted(cit)
+                                  ? 'Pending verification (approval metadata omitted)'
+                                  : 'Pending SME Review'}
                               </span>
 
                               {cit.official_source && (
@@ -1096,16 +1371,21 @@ export default function AiRagFindingsView({
                           ) : (
                             queryResult.provenance.map((p, idx) => (
                               <tr key={idx} className="hover:bg-slate-800/30 transition-colors">
-                                <td className="py-3 px-4 font-mono text-amber-400">{p.record_id || p.recordId || '—'}</td>
-                                <td className="py-3 px-4 font-mono text-slate-300">{p.chunk_id || '—'}</td>
+                                <td className="py-3 px-4 font-mono text-amber-400">{p.record_id}</td>
+                                <td className="py-3 px-4 font-mono text-slate-300">{p.chunk_id}</td>
                                 <td className="py-3 px-4 text-white font-semibold">
-                                  {p.regulation || p.title || p.sourceId || p.source_id || 'Regulatory Corpus'} ({p.section_article || p.section || '—'})
+                                  {p.regulation} ({p.section_article})
                                 </td>
-                                <td className="py-3 px-4 text-slate-400">{p.regulator || '—'}</td>
-                                <td className="py-3 px-4 font-mono text-amber-400 font-bold">{p.similarity_score ?? '—'}</td>
+                                <td className="py-3 px-4 text-slate-400">{p.regulator}</td>
+                                <td className="py-3 px-4 font-mono text-amber-400 font-bold">{p.similarity_score}</td>
                                 <td className="py-3 px-4">
                                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950/40 text-amber-300 border border-amber-800/50">
-                                    {p.validation_status || p.validationStatus || 'VALIDATED'}
+                                    {p.validation_status ||
+                                      (isItemMetadataOmitted(p)
+                                        ? 'Pending verification (metadata omitted)'
+                                        : p.is_approved_for_rag === true
+                                        ? 'Approved for RAG'
+                                        : 'Pending SME validation')}
                                   </span>
                                 </td>
                               </tr>
@@ -1124,60 +1404,47 @@ export default function AiRagFindingsView({
                           No regulatory conflicts or overlaps identified for this query.
                         </div>
                       ) : (
-                        queryResult.conflicts.map((conf, idx) => {
-                          const confId = conf.conflict_id || conf.conflictId || `CONF-${idx + 1}`;
-                          const confType = conf.conflict_type || conf.contradictionType || 'OVERLAP';
-                          const source1 = conf.source_1 || conf.advisorA?.name || 'Source 1';
-                          const source2 = conf.source_2 || conf.advisorB?.name || 'Source 2';
-                          const comparisonText =
-                            conf.requirement_comparison ||
-                            conf.summary ||
-                            conf.message ||
-                            conf.advisorA?.recommendation ||
-                            conf.relationship ||
-                            'Regulatory rule comparison recorded.';
-                          return (
-                            <div
-                              key={confId || idx}
-                              className="rounded-xl border border-slate-800 bg-[#121214] p-5 space-y-3"
-                            >
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs font-bold text-amber-400">{confId}</span>
-                                  <span className="text-slate-500">·</span>
-                                  <span className="text-sm font-bold text-white">{conf.topic || 'Regulatory Overlap'}</span>
-                                </div>
-
-                                <div>
-                                  {confType === 'OVERLAP' || confType === 'REGULATORY_OVERLAP' ? (
-                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-blue-800/80 bg-blue-950/40 text-blue-300">
-                                      <span>Complementary Overlap ({confType})</span>
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-rose-800/80 bg-rose-950/40 text-rose-300">
-                                      <span>{confType || 'Potential Contradiction'}</span>
-                                    </span>
-                                  )}
-                                </div>
+                        queryResult.conflicts.map((conf, idx) => (
+                          <div
+                            key={conf.conflict_id || idx}
+                            className="rounded-xl border border-slate-800 bg-[#121214] p-5 space-y-3"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-bold text-amber-400">{conf.conflict_id}</span>
+                                <span className="text-slate-500">·</span>
+                                <span className="text-sm font-bold text-white">{conf.topic}</span>
                               </div>
 
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-                                <div className="p-3 rounded bg-slate-900 border border-slate-800">
-                                  <span className="text-slate-400 font-bold block mb-1">SOURCE 1:</span>
-                                  <span className="text-white font-semibold">{source1}</span>
-                                </div>
-                                <div className="p-3 rounded bg-slate-900 border border-slate-800">
-                                  <span className="text-slate-400 font-bold block mb-1">SOURCE 2:</span>
-                                  <span className="text-white font-semibold">{source2}</span>
-                                </div>
-                              </div>
-
-                              <div className="text-xs text-slate-300 leading-relaxed pt-1">
-                                {comparisonText}
+                              <div>
+                                {conf.conflict_type === 'OVERLAP' ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-blue-800/80 bg-blue-950/40 text-blue-300">
+                                    <span>Complementary Overlap (OVERLAP)</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border border-rose-800/80 bg-rose-950/40 text-rose-300">
+                                    <span>Potential Contradiction</span>
+                                  </span>
+                                )}
                               </div>
                             </div>
-                          );
-                        })
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
+                              <div className="p-3 rounded bg-slate-900 border border-slate-800">
+                                <span className="text-slate-400 font-bold block mb-1">SOURCE 1:</span>
+                                <span className="text-white font-semibold">{conf.source_1}</span>
+                              </div>
+                              <div className="p-3 rounded bg-slate-900 border border-slate-800">
+                                <span className="text-slate-400 font-bold block mb-1">SOURCE 2:</span>
+                                <span className="text-white font-semibold">{conf.source_2}</span>
+                              </div>
+                            </div>
+
+                            <div className="text-xs text-slate-300 leading-relaxed pt-1">
+                              {conf.requirement_comparison}
+                            </div>
+                          </div>
+                        ))
                       )}
                     </div>
                   )}
@@ -1283,55 +1550,84 @@ export default function AiRagFindingsView({
               )}
             </div>
 
-            {/* Advice Pair & Topic Selector */}
+            {/* Authoritative Project Advisor Selectors & Topic Controls (C-2) */}
+            {projectAdvicesError && (
+              <RagErrorAlert error={projectAdvicesError} />
+            )}
+
+            {!isLoadingAdvices && !projectAdvicesError && targetProjectId && projectAdvices.length < 2 && (
+              <div className="rounded-xl border border-amber-800/70 bg-amber-950/25 p-4 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    At least <strong>two</strong> backend-persisted advisor opinions for project <code className="font-mono">{targetProjectId}</code> are required to compare positions (found {projectAdvices.length}).
+                  </span>
+                </div>
+                {onNavigateTab && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('Advisor Advice')}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-semibold shrink-0 cursor-pointer"
+                  >
+                    Open Advisor Advice &rarr;
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5">
-                  FIRST ADVICE RECORD
+                <label
+                  htmlFor="compare-advisor-1"
+                  className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5"
+                >
+                  ADVISOR POSITION 1 (PROJECT-AUTHORIZED)
                 </label>
                 <select
-                  value={compareAdvice1Id}
-                  onChange={(e) => setCompareAdvice1Id(e.target.value)}
-                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
+                  id="compare-advisor-1"
+                  aria-label="Advisor Position 1"
+                  value={selectedAdvisor1Id}
+                  onChange={(e) => setSelectedAdvisor1Id(e.target.value)}
+                  disabled={isLoadingAdvices || projectAdvices.length === 0}
+                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
                 >
-                  <option value="">Select first advice submission...</option>
-                  {projectAdviceOptions.map((adv) => {
-                    const id = String(adv.advice_id ?? adv.id);
-                    return (
-                      <option key={id} value={id}>
-                        #{id} · {adv.advisor_name || 'Advisor'} — {adv.title || 'Advice'}
-                      </option>
-                    );
-                  })}
+                  <option value="">
+                    {isLoadingAdvices ? 'Loading project advisors...' : '-- Select Advisor Opinion 1 --'}
+                  </option>
+                  {projectAdvices.map((adv) => (
+                    <option key={`adv1-${adv.advice_id}`} value={String(adv.advice_id)}>
+                      {`ADV-${adv.advice_id} · ${adv.advisor_name || 'Advisor'} — ${adv.title}`}
+                    </option>
+                  ))}
                 </select>
               </div>
+
               <div>
-                <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5">
-                  SECOND ADVICE RECORD
+                <label
+                  htmlFor="compare-advisor-2"
+                  className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 font-bold mb-1.5"
+                >
+                  ADVISOR POSITION 2 (PROJECT-AUTHORIZED)
                 </label>
                 <select
-                  value={compareAdvice2Id}
-                  onChange={(e) => setCompareAdvice2Id(e.target.value)}
-                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
+                  id="compare-advisor-2"
+                  aria-label="Advisor Position 2"
+                  value={selectedAdvisor2Id}
+                  onChange={(e) => setSelectedAdvisor2Id(e.target.value)}
+                  disabled={isLoadingAdvices || projectAdvices.length === 0}
+                  className="w-full bg-[#121214] border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-amber-500/60"
                 >
-                  <option value="">Select second advice submission...</option>
-                  {projectAdviceOptions.map((adv) => {
-                    const id = String(adv.advice_id ?? adv.id);
-                    return (
-                      <option key={id} value={id}>
-                        #{id} · {adv.advisor_name || 'Advisor'} — {adv.title || 'Advice'}
-                      </option>
-                    );
-                  })}
+                  <option value="">
+                    {isLoadingAdvices ? 'Loading project advisors...' : '-- Select Advisor Opinion 2 --'}
+                  </option>
+                  {projectAdvices.map((adv) => (
+                    <option key={`adv2-${adv.advice_id}`} value={String(adv.advice_id)}>
+                      {`ADV-${adv.advice_id} · ${adv.advisor_name || 'Advisor'} — ${adv.title}`}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
-
-            {projectAdviceOptions.length < 2 && (
-              <div className="p-3 rounded-xl border border-amber-800/50 bg-amber-950/20 text-xs text-amber-300">
-                At least two submitted advice records on the active project are required for side-by-side comparison.
-              </div>
-            )}
 
             {/* Topic & Compare Trigger */}
             <div className="flex flex-col sm:flex-row items-center gap-3">
@@ -1351,7 +1647,15 @@ export default function AiRagFindingsView({
                 <button
                   type="button"
                   onClick={handleCompareSubmit}
-                  disabled={isComparing || !compareAdvice1Id || !compareAdvice2Id || compareAdvice1Id === compareAdvice2Id}
+                  disabled={
+                    isComparing ||
+                    isLoadingAdvices ||
+                    !targetProjectId ||
+                    projectAdvices.length < 2 ||
+                    !selectedAdvisor1Id ||
+                    !selectedAdvisor2Id ||
+                    selectedAdvisor1Id === selectedAdvisor2Id
+                  }
                   className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] disabled:opacity-50 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-md cursor-pointer transition-colors"
                 >
                   {isComparing ? (
@@ -1361,7 +1665,7 @@ export default function AiRagFindingsView({
                     </>
                   ) : (
                     <>
-                      <span>{compareResult ? 'Re-Run Comparison' : 'Run Comparison'}</span>
+                      <span>Compare Positions</span>
                       <RefreshCw className="w-4 h-4" />
                     </>
                   )}
@@ -1369,6 +1673,11 @@ export default function AiRagFindingsView({
               </div>
             </div>
           </div>
+
+          {/* COMPARISON ERROR NOTIFICATION */}
+          {!isComparing && (
+            <RagErrorAlert error={compareError} onRetry={() => handleCompareSubmit()} retryLabel="Retry Comparison" />
+          )}
 
           {/* COMPARISON LOADING */}
           {isComparing && (
@@ -1382,7 +1691,7 @@ export default function AiRagFindingsView({
           )}
 
           {/* COMPARISON PROMPT */}
-          {!compareResult && !isComparing && (
+          {!compareResult && !isComparing && !compareError && (
             <div className="rounded-2xl border border-slate-800/90 bg-[#161619] p-8 text-center shadow-xl space-y-3 animate-fadeIn">
               <GitCompare className="w-8 h-8 text-amber-400 mx-auto opacity-80" />
               <h3 className="text-base font-bold text-white">Compare Advisor Recommendations</h3>
@@ -1407,10 +1716,11 @@ export default function AiRagFindingsView({
                       <h3 className="text-base font-bold text-white mt-0.5">
                         {compareResult.advisor_1?.advisor_name}
                       </h3>
-                      <p className="text-xs text-slate-400">
-                        {compareResult.advisor_1?.firm || compareResult.advisor_1?.organization || 'Independent Advisory'}
-                        {compareResult.advisor_1?.domain ? ` (${compareResult.advisor_1.domain})` : ''}
-                      </p>
+                      {(compareResult.advisor_1?.firm || compareResult.advisor_1?.domain) && (
+                        <p className="text-xs text-slate-400">
+                          {[compareResult.advisor_1?.firm, compareResult.advisor_1?.domain].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
                     </div>
                     {(compareResult.advisor_1?.source_ref || compareResult.advisor_1?.source_reference) && (
                       <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
@@ -1434,10 +1744,11 @@ export default function AiRagFindingsView({
                       <h3 className="text-base font-bold text-white mt-0.5">
                         {compareResult.advisor_2?.advisor_name}
                       </h3>
-                      <p className="text-xs text-slate-400">
-                        {compareResult.advisor_2?.firm || compareResult.advisor_2?.organization || 'Independent Advisory'}
-                        {compareResult.advisor_2?.domain ? ` (${compareResult.advisor_2.domain})` : ''}
-                      </p>
+                      {(compareResult.advisor_2?.firm || compareResult.advisor_2?.domain) && (
+                        <p className="text-xs text-slate-400">
+                          {[compareResult.advisor_2?.firm, compareResult.advisor_2?.domain].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
                     </div>
                     {(compareResult.advisor_2?.source_ref || compareResult.advisor_2?.source_reference) && (
                       <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
@@ -1632,7 +1943,7 @@ export default function AiRagFindingsView({
               <div>
                 <span className="text-slate-400 font-mono text-[11px] uppercase font-bold">Query / Evidence Item:</span>
                 <p className="text-xs sm:text-sm text-slate-200 bg-[#121214] p-3.5 rounded-xl border border-slate-800 mt-1.5 font-medium leading-relaxed">
-                  {getReviewTitle(selectedReviewForModal)}
+                  {getReviewFields(selectedReviewForModal).summary}
                 </p>
               </div>
 

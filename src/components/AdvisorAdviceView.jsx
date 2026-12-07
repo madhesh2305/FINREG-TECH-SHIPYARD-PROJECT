@@ -1,11 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { ArrowLeft, Check, CheckCircle2, AlertTriangle, RefreshCw, MessageSquare } from 'lucide-react';
 import {
-  getProjectAdvice,
+  getAuthoritativeProjectAdvices,
+  parseNumericAdviceId,
   updateProjectAdvice,
   requestAdviceClarification,
   getAdviceClarifications,
 } from '../services/advisorService';
+import { formatApiErrorMessage } from '../services/api';
+import { resolveProjectId } from '../services/projectService';
+
+function mapAdviceRecord(r, activeProject) {
+  const numericId = parseNumericAdviceId(r?.advice_id ?? r?.id);
+  const isAccepted =
+    String(r?.advice_status || '').toUpperCase() === 'REVIEWED' ||
+    String(r?.advice_status || '').toUpperCase() === 'ACCEPTED' ||
+    String(r?.display_status || '').toLowerCase() === 'accepted';
+  return {
+    id: `ADV-${numericId || r.advice_id}`,
+    advice_id: numericId,
+    advisor: r.advisor_name || 'Advisor',
+    expertise: r.advisor_organization || 'Regulatory Advisory',
+    requirement: r.title || 'Requirement Review',
+    project: activeProject?.name || `Project ${r.project_id}`,
+    source: r.source_links?.[0]?.source_title || 'Regulatory Standard',
+    authority: 'Supervisory Authority',
+    adviceSummary: (r.advice_text || r.recommendation || '').slice(0, 42) + ((r.advice_text || r.recommendation || '').length > 42 ? '...' : ''),
+    recommendation: r.recommendation || '',
+    comments: r.advice_text || '',
+    attachment: r.assumptions || 'Advisory-Notes.pdf',
+    dateSubmitted: r.submitted_at
+      ? new Date(r.submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      : 'Recently',
+    status: r.display_status || (isAccepted ? 'Accepted' : 'Pending Review'),
+    rawStatus: r.advice_status || (isAccepted ? 'REVIEWED' : 'SUBMITTED'),
+    statusBadge: isAccepted
+      ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
+      : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
+    dotColor: isAccepted ? 'bg-emerald-500' : 'bg-amber-500',
+  };
+}
 
 export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigateToDecisions, onAdviceAction }) {
   const [selectedAdvice, setSelectedAdvice] = useState(null);
@@ -21,77 +55,45 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
   const [clarificationError, setClarificationError] = useState(null);
   const [clarificationsThread, setClarificationsThread] = useState([]);
 
-  const mapAdviceRecords = (data) =>
-    Array.isArray(data)
-      ? data.map((r, idx) => ({
-          id: `ADV-${r.advice_id || idx + 1}`,
-          advice_id: r.advice_id,
-          advisor: r.advisor_name || 'Advisor',
-          expertise: r.advisor_organization || 'Regulatory Advisory',
-          requirement: r.title || 'Requirement Review',
-          project: activeProject?.name || `Project ${r.project_id}`,
-          source: r.source_links?.[0]?.source_title || 'Regulatory Standard',
-          authority: 'Supervisory Authority',
-          adviceSummary: (r.advice_text || r.recommendation || '').slice(0, 42) + '...',
-          recommendation: r.recommendation || '',
-          comments: r.advice_text || '',
-          attachment: r.assumptions || 'Advisory-Notes.pdf',
-          dateSubmitted: r.submitted_at
-            ? new Date(r.submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-            : 'Recently',
-          status: r.display_status || (r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED' ? 'Accepted' : 'Pending Review'),
-          statusBadge:
-            r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED'
-              ? 'border-emerald-800/80 bg-emerald-950/60 text-emerald-400'
-              : 'border-amber-800/80 bg-amber-950/60 text-amber-400',
-          dotColor: r.advice_status === 'REVIEWED' || r.advice_status === 'ACCEPTED' ? 'bg-emerald-500' : 'bg-amber-500',
-        }))
-      : [];
+  const activePid = resolveProjectId(activeProject);
+
+  const loadAdvice = useCallback(async () => {
+    if (!activePid) {
+      setAdviceList([]);
+      return [];
+    }
+    try {
+      const data = await getAuthoritativeProjectAdvices(activePid);
+      const validRows = Array.isArray(data)
+        ? data.filter((r) => parseNumericAdviceId(r?.advice_id ?? r?.id) !== null)
+        : [];
+      const mapped = validRows.map((r) => mapAdviceRecord(r, activeProject));
+      setAdviceList(mapped);
+      setStatusError(null);
+      return mapped;
+    } catch (err) {
+      console.warn('[AdvisorAdviceView] Failed to fetch live advice:', err.message);
+      setStatusError(formatApiErrorMessage(err, 'Failed to load advice records from backend.'));
+      setAdviceList([]);
+      return [];
+    }
+  }, [activePid, activeProject]);
 
   useEffect(() => {
-    let isMounted = true;
-    async function loadAdvice() {
-      const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
-      if (!pid) {
-        if (isMounted) setAdviceList([]);
-        return;
-      }
-      try {
-        const data = await getProjectAdvice(pid);
-        if (isMounted) {
-          setAdviceList(mapAdviceRecords(data));
-        }
-      } catch (err) {
-        console.warn('[AdvisorAdviceView] Failed to fetch live advice:', err.message);
-        if (isMounted) {
-          setAdviceList([]);
-          setStatusError(`Failed to load project advice: ${err.message || 'Server error'}`);
-        }
-      }
-    }
     loadAdvice();
-    return () => {
-      isMounted = false;
-    };
-  }, [activeProject]);
+  }, [loadAdvice]);
 
   const handleUpdateStatus = async (id, newStatus) => {
     const targetItem = adviceList.find((a) => a.id === id);
-    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
-    const backendStatus = newStatus === 'Accepted' ? 'REVIEWED' : 'SUBMITTED';
-
-    if (!pid) {
-      setStatusError('No active project selected. Unable to update advice status.');
+    if (!activePid) {
+      setStatusError('No active project selected. Select a project before updating advice.');
       return;
     }
+    const backendStatus = newStatus === 'Accepted' ? 'REVIEWED' : 'SUBMITTED';
 
-    // ADV-STATUS-02: Prevent accepting unconfirmed local timestamp IDs (e.g. 1796039046065)
+    // ADV-STATUS-02: Prevent accepting records lacking a backend database ID
     if (!targetItem?.advice_id || String(targetItem.advice_id).length > 11) {
-      const isTimestampId = targetItem?.advice_id && String(targetItem.advice_id).length > 11;
-      const warnMsg = isTimestampId
-        ? `Cannot accept: Advice record (ID: ${targetItem.advice_id}) is a client-side prototype record. The backend rejected the initial submission.`
-        : 'Cannot accept: Advice record lacks a valid backend database ID.';
-      setStatusError(warnMsg);
+      setStatusError('Cannot accept: Advice record lacks a valid backend database ID.');
       setToastMsg('Status update blocked: Unverified backend ID');
       setTimeout(() => setToastMsg(null), 3500);
       return;
@@ -101,31 +103,27 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
     setStatusError(null);
 
     try {
-      await updateProjectAdvice(pid, targetItem.advice_id, { advice_status: backendStatus });
+      const updatedRecord = await updateProjectAdvice(activePid, targetItem.advice_id, {
+        advice_status: backendStatus,
+      });
 
-      // Refresh advice list directly from backend to verify persisted status
-      const refreshedData = await getProjectAdvice(pid);
-      const refreshedMapped = mapAdviceRecords(refreshedData);
+      // Refresh authoritative advice records from backend after persistence
+      const refreshedList = await loadAdvice();
+      const refreshedTarget =
+        refreshedList.find((item) => item.advice_id === targetItem.advice_id) ||
+        mapAdviceRecord(updatedRecord, activeProject);
 
-      if (refreshedMapped.length > 0) {
-        setAdviceList(refreshedMapped);
-        if (selectedAdvice && selectedAdvice.id === id) {
-          const refreshedSelected = refreshedMapped.find(
-            (item) => String(item.advice_id) === String(targetItem.advice_id) || item.id === id
-          );
-          if (refreshedSelected) {
-            setSelectedAdvice(refreshedSelected);
-          }
-        }
+      if (selectedAdvice && (selectedAdvice.id === id || selectedAdvice.advice_id === targetItem.advice_id)) {
+        setSelectedAdvice(refreshedTarget);
       }
 
-      setToastMsg(`Advice status updated and verified from backend for ${id}`);
+      setToastMsg(`Advice status updated to "${refreshedTarget.status}" for ${id}`);
       setTimeout(() => setToastMsg(null), 3000);
       if (onAdviceAction) onAdviceAction();
     } catch (err) {
       console.warn('[AdvisorAdviceView] Backend status update failed:', err.message);
-      const errMsg = err.message || 'Server error';
-      setStatusError(`Status update failed: Backend PATCH /projects/${pid}/advice/${targetItem.advice_id} returned ${errMsg}.`);
+      const errMsg = formatApiErrorMessage(err, 'Server error');
+      setStatusError(`Status update failed (PATCH /projects/${activePid}/advice/${targetItem.advice_id}): ${errMsg}`);
       setToastMsg(`Update failed: ${errMsg}`);
       setTimeout(() => setToastMsg(null), 4000);
     } finally {
@@ -135,18 +133,17 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
 
   useEffect(() => {
     let isMounted = true;
-    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
     const aid = selectedAdvice?.advice_id;
     setIsClarificationOpen(false);
     setClarificationMessage('');
     setClarificationError(null);
-    if (!pid || !aid) {
+    if (!activePid || !aid) {
       setClarificationsThread([]);
       return () => {
         isMounted = false;
       };
     }
-    getAdviceClarifications(pid, aid)
+    getAdviceClarifications(activePid, aid)
       .then((list) => {
         if (isMounted) setClarificationsThread(Array.isArray(list) ? list : []);
       })
@@ -156,21 +153,20 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
     return () => {
       isMounted = false;
     };
-  }, [selectedAdvice?.advice_id, activeProject]);
+  }, [selectedAdvice?.advice_id, activePid]);
 
   const handleSubmitClarification = async (e) => {
     if (e) e.preventDefault();
-    const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
     const aid = selectedAdvice?.advice_id;
-    if (!pid || !aid) {
+    if (!activePid || !aid) {
       setClarificationError('Project ID and backend advice ID are required to request clarification.');
       return;
     }
     setIsSubmittingClarification(true);
     setClarificationError(null);
     try {
-      await requestAdviceClarification(pid, aid, { message: clarificationMessage });
-      const updatedThread = await getAdviceClarifications(pid, aid).catch(() => []);
+      await requestAdviceClarification(activePid, aid, { message: clarificationMessage });
+      const updatedThread = await getAdviceClarifications(activePid, aid).catch(() => []);
       setClarificationsThread(Array.isArray(updatedThread) ? updatedThread : []);
       setClarificationMessage('');
       setIsClarificationOpen(false);
@@ -178,7 +174,7 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
       setTimeout(() => setToastMsg(null), 3500);
       if (onAdviceAction) onAdviceAction();
     } catch (err) {
-      setClarificationError(`Failed to submit clarification request: ${err.message || 'Server error'}`);
+      setClarificationError(`Failed to submit clarification request: ${formatApiErrorMessage(err, 'Server error')}`);
     } finally {
       setIsSubmittingClarification(false);
     }
@@ -390,7 +386,7 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
             )}
 
             {/* UAT-DECISION-01: Clear next step distinguishing advice acceptance from governance decisions */}
-            {selectedAdvice.status === 'Accepted' && (
+            {(selectedAdvice.status === 'Accepted' || selectedAdvice.rawStatus === 'REVIEWED') && (
               <div className="p-4 rounded-xl border border-emerald-800/60 bg-emerald-950/30 text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <p className="font-bold text-emerald-300">
@@ -505,21 +501,24 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
                 Request clarification
               </button>
 
-              <button
-                type="button"
-                disabled={isUpdatingStatus || selectedAdvice.status === 'Accepted' || !selectedAdvice.advice_id || String(selectedAdvice.advice_id).length > 11}
-                onClick={() => handleUpdateStatus(selectedAdvice.id, 'Accepted')}
-                className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-colors cursor-pointer flex items-center gap-2"
-              >
-                {isUpdatingStatus && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                <span>
-                  {selectedAdvice.status === 'Accepted'
-                    ? 'Accepted'
-                    : isUpdatingStatus
-                    ? 'Accepting...'
-                    : 'Accept advice'}
+              {selectedAdvice.status === 'Accepted' || selectedAdvice.rawStatus === 'REVIEWED' ? (
+                <span className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border border-emerald-800/80 bg-emerald-950/60 text-emerald-300 font-bold text-xs sm:text-sm">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <span>Accepted (Persisted)</span>
                 </span>
-              </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isUpdatingStatus || !selectedAdvice.advice_id || String(selectedAdvice.advice_id).length > 11}
+                  onClick={() => handleUpdateStatus(selectedAdvice.id, 'Accepted')}
+                  className="px-6 py-2.5 rounded-xl bg-[#e6a13d] hover:bg-[#d8932f] disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition-colors cursor-pointer flex items-center gap-2"
+                >
+                  {isUpdatingStatus && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {isUpdatingStatus ? 'Accepting...' : 'Accept advice'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -547,6 +546,34 @@ export default function AdvisorAdviceView({ isDarkMode, activeProject, onNavigat
           One shared record of submitted advice and the latest Builder response.
         </p>
       </div>
+
+      {statusError && (
+        <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-rose-300">Unable to load or update backend advice</p>
+              <p className="text-slate-300 text-xs mt-1 leading-relaxed">{statusError}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={loadAdvice}
+              className="text-xs font-semibold text-white bg-rose-700/80 hover:bg-rose-600 cursor-pointer px-2.5 py-1 rounded transition-colors"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusError(null)}
+              className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Card Container */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#161619] shadow-lg overflow-hidden">

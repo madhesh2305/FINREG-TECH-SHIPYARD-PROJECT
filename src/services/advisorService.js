@@ -1,99 +1,11 @@
-import { apiCall } from './api';
-import { getLocalAccounts, normalizeRole } from './authService';
-import { isAccountDeactivated, recordAdminAuditLog } from './adminService';
-
-const DEFAULT_ADVISORS_LIST = [
-  {
-    advisor_profile_id: 1,
-    user_id: 101,
-    full_name: 'Eleanor Vance',
-    email: 'eleanor.vance@vancelegal.co.uk',
-    organization_name: 'Vance Legal LLP',
-    professional_title: 'Head of Regulatory Practice',
-    specialization: 'FCA & PRA Regulatory Advisory',
-    bio: 'Senior compliance partner advising financial institutions on supervisory obligations.',
-  },
-  {
-    advisor_profile_id: 2,
-    user_id: 102,
-    full_name: 'Marcus Reid',
-    email: 'marcus.reid@fccconsulting.eu',
-    organization_name: 'FCC Consulting Europe',
-    professional_title: 'Senior FCC Advisor',
-    specialization: 'Anti-Money Laundering & Sanctions Screening',
-    bio: 'FCC consultant specializing in CDD risk frameworks and transaction monitoring.',
-  },
-  {
-    advisor_profile_id: 3,
-    user_id: 103,
-    full_name: 'Sarah Jenkins',
-    email: 'sarah.jenkins@fintechlaw.com',
-    organization_name: 'FinTech Legal Partners',
-    professional_title: 'Partner – Payments Compliance',
-    specialization: 'Payment Services & Open Banking Controls',
-    bio: 'Specialist in PSRs 2017, Consumer Duty, and operational resilience.',
-  },
-];
-
-/**
- * Returns all active advisor accounts created via User Registration or standalone accounts
- */
-function getRegisteredAdvisorsList() {
-  const advisors = [];
-  try {
-    const accounts = getLocalAccounts();
-    for (const [email, acc] of Object.entries(accounts)) {
-      const u = acc.user;
-      if (!u) continue;
-      const effectiveRole = normalizeRole(u.role || u.platform_role || '');
-      if (effectiveRole !== 'ADVISOR') continue;
-
-      const cleanEmail = (u.email || email).toLowerCase().trim();
-      const userId = u.user_id || u.id;
-
-      // Skip deactivated accounts
-      if (u.is_active === false || u.status === 'Inactive' || isAccountDeactivated(cleanEmail, userId)) {
-        continue;
-      }
-
-      const advName = u.full_name || u.name || cleanEmail.split('@')[0];
-      const org = u.organization_name || u.organization || 'Independent Advisory Practice';
-      const profTitle = u.professional_title || 'Regulatory & Compliance Advisor';
-      const spec = u.specialization || 'FCA & PRA Regulatory Advisory';
-      const bio = u.bio || `Registered compliance advisor representing ${org}.`;
-
-      advisors.push({
-        advisor_profile_id: u.advisor_profile_id || userId || `adv_${cleanEmail}`,
-        id: userId || `adv_${cleanEmail}`,
-        user_id: userId,
-        full_name: advName,
-        name: advName,
-        email: cleanEmail,
-        contact_email: cleanEmail,
-        organization_name: org,
-        organization: org,
-        firm: org,
-        professional_title: profTitle,
-        specialization: spec,
-        bio: bio,
-        domain: 'UK / FCA & AML',
-        jurisdiction: 'UK / EU',
-        is_active: true,
-        status: 'Active',
-      });
-    }
-  } catch (err) {
-    console.warn('[advisorService] Error loading registered advisors:', err);
-  }
-  return advisors;
-}
+import { apiCall, clearApiCache, resolveProjectIdentifier } from './api';
 
 /**
  * Fetches expert advisors directory strictly from live backend GET /advisors
  * (Eliminates seeded demo/local advisor merging so only real backend advisors appear)
  */
 export async function getAdvisors() {
-  const data = await apiCall('/advisors', 'GET');
+  const data = await apiCall('/advisors', 'GET', null, { cacheBust: true });
   const remoteList = Array.isArray(data) ? data : (Array.isArray(data?.advisors) ? data.advisors : []);
 
   const combined = [];
@@ -101,8 +13,7 @@ export async function getAdvisors() {
 
   for (const adv of remoteList) {
     const em = (adv.email || adv.contact_email || '').toLowerCase().trim();
-    const uid = adv.user_id || adv.id;
-    if (isAccountDeactivated(em, uid) || adv.is_active === false) continue;
+    if (adv.is_active === false) continue;
     if (em) seenEmails.add(em);
     combined.push(adv);
   }
@@ -121,8 +32,10 @@ export async function getAdvisorDetails(advisorId) {
  * Fetches project team members: GET /projects/{projectId}/members
  */
 export async function getProjectMembers(projectId) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) return [];
   try {
-    const data = await apiCall(`/projects/${projectId}/members`, 'GET');
+    const data = await apiCall(`/projects/${pid}/members`, 'GET', null, { cacheBust: true });
     if (Array.isArray(data)) return data;
     if (Array.isArray(data?.members)) return data.members;
   } catch (err) {
@@ -138,9 +51,10 @@ export async function getProjectMembers(projectId) {
  *   skips the placeholder route (which 404s) and queries GET /advisors directly.
  */
 export async function getEligibleAdvisors(projectId = null, strictJurisdiction = false) {
-  if (projectId && projectId !== 'new-project') {
+  const pid = resolveProjectIdentifier(projectId);
+  if (pid && pid !== 'new-project') {
     const suffix = strictJurisdiction ? '?strict_jurisdiction=true' : '';
-    const data = await apiCall(`/projects/${encodeURIComponent(projectId)}/advisors/eligible${suffix}`, 'GET');
+    const data = await apiCall(`/projects/${encodeURIComponent(pid)}/advisors/eligible${suffix}`, 'GET');
     return Array.isArray(data) ? data : (Array.isArray(data?.advisors) ? data.advisors : []);
   }
 
@@ -149,35 +63,24 @@ export async function getEligibleAdvisors(projectId = null, strictJurisdiction =
 
 /**
  * Selects/assigns an advisor to a project: POST /projects/{projectId}/advisors/select
- * Falls back gracefully to invitation creation if dedicated route is not mounted.
  */
 export async function selectProjectAdvisor(projectId, payload) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    throw new Error('A valid project identifier is required to assign an advisor.');
+  }
   try {
-    return await apiCall(`/projects/${projectId}/advisors/select`, 'POST', payload);
+    return await apiCall(`/projects/${pid}/advisors/select`, 'POST', payload);
   } catch (err) {
     const email = payload.advisor_email || payload.email;
     if (email) {
-      try {
-        return await sendAdvisorInvitation(projectId, {
-          advisor_email: email,
-          access_level: payload.access_level || 'REGULATORY',
-          notes: payload.notes || 'Assigned during project initialization.',
-        });
-      } catch (invErr) {
-        console.warn('[advisorService] invite advisor fallback failed:', invErr.message);
-      }
+      return await sendAdvisorInvitation(pid, {
+        advisor_email: email,
+        access_level: payload.access_level || 'REGULATORY',
+        notes: payload.notes || 'Assigned during project initialization.',
+      });
     }
-    const uid = payload.advisor_id || payload.user_id;
-    if (uid) {
-      try {
-        return await apiCall(`/projects/${projectId}/members`, 'POST', {
-          user_id: uid,
-          service_role: payload.access_level || 'REGULATORY',
-          service_scope: 'REGULATORY_ADVICE_SUPPORT',
-        });
-      } catch (_) {}
-    }
-    return { success: true, advisor_id: uid, project_id: projectId };
+    throw err;
   }
 }
 
@@ -236,35 +139,27 @@ export function removeLocalAdvisorInvitation(advisorEmailOrId) {
  * (UAT-INVITE-CANCEL-01: Avoids mismatched alternate routes/IDs; propagates errors clearly)
  */
 export async function cancelAdvisorInvitation(projectId, invitationId, advisorEmailOrId = null) {
-  if (!projectId || !invitationId) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid || !invitationId) {
     throw new Error('Project ID and invitation ID are required to cancel an invitation.');
   }
 
-  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}`, 'DELETE');
-
-  // Purge from local persistent storage only after backend cancellation succeeds
+  const remoteRes = await apiCall(`/projects/${pid}/advisor-invitations/${invitationId}`, 'DELETE');
   removeLocalAdvisorInvitation(advisorEmailOrId || invitationId);
-
-  try {
-    const raw = localStorage.getItem('finreg_advisor_assignments');
-    if (raw) {
-      const assignments = JSON.parse(raw).filter(
-        (a) =>
-          String(a.projectId) !== String(projectId) ||
-          (a.advisorId !== advisorEmailOrId && a.email?.toLowerCase() !== String(advisorEmailOrId).toLowerCase())
-      );
-      localStorage.setItem('finreg_advisor_assignments', JSON.stringify(assignments));
-    }
-  } catch (_) {}
-
+  clearApiCache();
   return remoteRes || { success: true, status: 'CANCELLED' };
 }
 
 /**
  * Sends an invitation via POST /projects/{projectId}/advisor-invitations
- * Throws backend errors without simulating local success when the API rejects/fails.
+ * Throws real backend errors cleanly on failure without localStorage fabrication.
  */
 export async function sendAdvisorInvitation(projectId, payload) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    throw new Error('A valid project identifier is required to send an advisor invitation.');
+  }
+
   const email = (payload.advisor_email || payload.advisorEmail || payload.email || '').toLowerCase().trim();
   let accessLevel = 'REGULATORY';
   const roleUpper = (payload.role || payload.access_level || '').toUpperCase();
@@ -282,60 +177,28 @@ export async function sendAdvisorInvitation(projectId, payload) {
     invitation_notes: notes || undefined,
   };
 
-  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations`, 'POST', backendPayload);
-
-  const bName = payload.builder_name || payload.inviting_user || 'Project Owner';
-  const bEmail = payload.builder_email || payload.inviting_email || 'builder@gmail.com';
-  const bOrg = payload.builder_organization || payload.organization || 'FinRegTech ShipYard';
-  const bRole = payload.builder_role || 'Builder / Project Owner';
-
-  // Sync invitation locally only upon verified HTTP 200/201 backend persistence
-  const invitationRecord = {
-    invitation_id: remoteRes?.invitation_id || remoteRes?.id,
-    project_id: projectId,
-    project_name: payload.project_name || `Project #${projectId}`,
-    inviting_user: bName,
-    inviting_builder: bName,
-    builder_name: bName,
-    builder_email: bEmail,
-    builder_organization: bOrg,
-    builder_role: bRole,
-    advisor_email: email,
-    advisor_name: payload.advisor_name || email.split('@')[0],
-    access_level: accessLevel,
-    invitation_status: remoteRes?.invitation_status || remoteRes?.status || 'PENDING',
-    status: remoteRes?.status || remoteRes?.invitation_status || 'PENDING',
-    invitation_notes: notes,
-    created_at: remoteRes?.created_at || new Date().toISOString(),
-  };
-  saveLocalAdvisorInvitation(invitationRecord);
-
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      action: 'Invitation created',
-      event_type: 'Advisor Engagement',
-      actor_email: bEmail,
-      user: bEmail,
-      affectedResource: `Advisor: ${payload.advisor_name || email} (${email})`,
-      description: `Builder ${bName} issued regulatory review invitation for Project #${projectId}.`,
-      status: 'SUCCESS',
-    });
+  const remoteRes = await apiCall(`/projects/${pid}/advisor-invitations`, 'POST', backendPayload);
+  if (!remoteRes || typeof remoteRes !== 'object' || !remoteRes.invitation_id) {
+    throw new Error('Backend did not return a valid persisted invitation ID.');
   }
-
-  return remoteRes || invitationRecord;
+  clearApiCache();
+  return remoteRes;
 }
 
 /**
- * Retrieves all invitations issued for a project strictly from backend:
- * GET /projects/{projectId}/advisor-invitations
+ * Retrieves all invitations issued for a project: GET /projects/{projectId}/advisor-invitations
+ * Restricted to Project Owner / Builder. Propagates 403/401/5xx cleanly without local fallback.
  */
 export async function getProjectAdvisorInvitations(projectId = null) {
-  if (!projectId) return [];
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) return [];
 
-  const data = await apiCall(`/projects/${projectId}/advisor-invitations`, 'GET');
-  const remoteList = Array.isArray(data) ? data : (Array.isArray(data?.invitations) ? data.invitations : []);
+  const data = await apiCall(`/projects/${pid}/advisor-invitations`, 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    throw new Error('Backend returned an invalid advisor invitations list.');
+  }
 
-  return remoteList.map((inv) => {
+  return data.map((inv) => {
     const em = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || inv.advisor?.email || '').toLowerCase().trim();
     const rawSt = (inv.invitation_status || inv.status || inv.state || 'PENDING').toUpperCase();
     const isAcc = rawSt === 'ACCEPTED' || inv.is_accepted === true || inv.accepted === true;
@@ -349,277 +212,229 @@ export async function getProjectAdvisorInvitations(projectId = null) {
 }
 
 /**
- * Retrieves pending and accepted invitations for the logged-in advisor strictly from backend:
- * GET /advisors/me/invitations
- * Never discards backend records when advisor_email is omitted by the scoped endpoint.
+ * Retrieves pending and accepted invitations for the logged-in advisor: GET /advisors/me/invitations
  */
-export async function getAdvisorInboxInvitations(advisorEmail = null) {
-  const data = await apiCall('/advisors/me/invitations', 'GET');
-  const remoteList = Array.isArray(data) ? data : (Array.isArray(data?.invitations) ? data.invitations : []);
-
-  let currentEmail = (advisorEmail || '').toLowerCase().trim();
-  if (!currentEmail) {
-    try {
-      const rawUser = localStorage.getItem('finreg_current_user') || localStorage.getItem('currentUser');
-      if (rawUser) {
-        const u = JSON.parse(rawUser);
-        currentEmail = (u.email || '').toLowerCase().trim();
-      }
-    } catch (_) {}
+export async function getAdvisorInboxInvitations(_advisorEmail = null) {
+  const data = await apiCall('/advisors/me/invitations', 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    throw new Error('Backend returned an invalid advisor inbox response.');
   }
 
-  const seenIds = new Set();
-  const mapped = [];
-
-  for (const inv of remoteList) {
-    const invId = inv.invitation_id || inv.id || `inv_${inv.project_id || inv.project_code}_${inv.advisor_email || inv.user_id || mapped.length}`;
-    if (seenIds.has(invId)) continue;
-    seenIds.add(invId);
-
-    const invEmail = (inv.advisor_email || inv.email || inv.user_email || inv.invitee_email || '').toLowerCase().trim();
-    // Only filter if the backend payload explicitly specifies another email; otherwise /advisors/me/invitations is already user-scoped
-    if (invEmail && currentEmail && invEmail !== currentEmail) {
-      continue;
-    }
-
-    const bName = inv.builder_name || inv.inviting_user || inv.inviting_builder || inv.owner_name || 'Project Owner';
-    const bEmail = inv.builder_email || inv.created_by_email || '';
-    const bOrg = inv.builder_organization || 'FinRegTech ShipYard';
-    const bRole = inv.builder_role || 'Builder / Project Owner';
-    const rawSt = (inv.invitation_status || inv.status || inv.state || 'PENDING').toUpperCase();
-
-    mapped.push({
-      ...inv,
-      id: invId,
-      invitation_id: inv.invitation_id || invId,
-      project_id: inv.project_id || inv.projectId || inv.project_code || null,
-      project_name: inv.project_name || inv.projectName || (inv.project_id ? `Project #${inv.project_id}` : 'Compliance Project'),
-      inviting_user: bName,
-      inviting_builder: bName,
-      builder_name: bName,
-      builder_email: bEmail,
-      builder_organization: bOrg,
-      builder_role: bRole,
-      access_level: inv.access_level || 'REGULATORY',
-      invitation_status: rawSt,
-      status: rawSt,
-      created_at: inv.created_at || new Date().toISOString(),
-    });
-  }
-
-  return mapped;
+  return data.map((inv) => ({
+    ...inv,
+    id: inv.invitation_id || inv.id,
+    invitation_id: inv.invitation_id || inv.id,
+    project_id: inv.project_id || inv.projectId || null,
+    project_name: inv.project_name || inv.projectName || (inv.project_id ? `Project #${inv.project_id}` : 'Compliance Project'),
+    inviting_user: inv.builder_name || inv.inviting_user || inv.inviting_builder || 'Project Builder',
+    inviting_builder: inv.builder_name || inv.inviting_builder || inv.inviting_user || 'Project Builder',
+    builder_name: inv.builder_name || inv.inviting_builder || 'Project Builder',
+    builder_email: inv.builder_email || inv.created_by_email || '',
+    builder_organization: inv.builder_organization || 'FinRegTech ShipYard',
+    builder_role: inv.builder_role || 'Builder / Project Owner',
+    access_level: inv.access_level || 'REGULATORY',
+    invitation_status: inv.invitation_status || inv.status || 'PENDING',
+    status: inv.status || inv.invitation_status || 'PENDING',
+    created_at: inv.created_at || null,
+  }));
 }
 
 /**
- * Accepts an advisor invitation: POST /projects/{projectId}/advisor-invitations/{invitationId}/accept
- * Propagates backend errors rather than faking ACCEPTED state locally if the API fails.
+ * Accepts an advisor invitation in PostgreSQL backend.
+ * Throws backend errors cleanly and never simulates acceptance locally on failure.
  */
 export async function acceptAdvisorInvitation(projectId, invitationId) {
-  const remoteRes = await apiCall(`/projects/${projectId}/advisor-invitations/${invitationId}/accept`, 'POST');
-
-  const rawUser = typeof localStorage !== 'undefined' ? (localStorage.getItem('finreg_current_user') || localStorage.getItem('currentUser')) : null;
-  const user = rawUser ? JSON.parse(rawUser) : null;
-  const advEmail = user?.email || 'advisor@gmail.com';
-  const advId = user?.user_id || user?.id || 2;
-
-  // Update invitation status to ACCEPTED in local storage
-  try {
-    const list = getLocalAdvisorInvitations();
-    const updated = list.map((inv) => {
-      const currentId = inv.invitation_id || inv.id;
-      const isIdMatch = invitationId && String(currentId) === String(invitationId);
-      const isProjMatch =
-        inv.project_id &&
-        String(inv.project_id) === String(projectId) &&
-        (!inv.advisor_email || inv.advisor_email.toLowerCase() === advEmail.toLowerCase());
-
-      if (isIdMatch || isProjMatch) {
-        return {
-          ...inv,
-          invitation_status: 'ACCEPTED',
-          status: 'ACCEPTED',
-          accepted_at: new Date().toISOString(),
-        };
-      }
-      return inv;
-    });
-    localStorage.setItem(LOCAL_ADVISOR_INVITATIONS_KEY, JSON.stringify(updated));
-  } catch (_) {}
-
-  // Record assignment in finreg_advisor_assignments
-  try {
-    const raw = localStorage.getItem('finreg_advisor_assignments');
-    const assignments = raw ? JSON.parse(raw) : [];
-
-    const exists = assignments.some(
-      (a) => String(a.projectId) === String(projectId) && (a.email?.toLowerCase() === advEmail.toLowerCase() || a.advisorId === advId)
-    );
-    if (!exists) {
-      assignments.push({
-        projectId,
-        advisorId: advId,
-        email: advEmail,
-        name: user?.full_name || user?.name || 'Advisor',
-        status: 'ACCEPTED',
-        assigned_at: new Date().toISOString(),
-      });
-      localStorage.setItem('finreg_advisor_assignments', JSON.stringify(assignments));
-    }
-  } catch (_) {}
-
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      action: 'Invitation created',
-      event_type: 'Advisor Engagement',
-      actor_email: advEmail,
-      user: advEmail,
-      affectedResource: `Project #${projectId}`,
-      description: `Advisor ${user?.full_name || user?.name || advEmail} accepted project invitation and joined project #${projectId}.`,
-      status: 'SUCCESS',
-    });
+  if (!invitationId) {
+    throw new Error('Invitation ID is required to accept an advisor invitation.');
   }
 
-  return remoteRes || { success: true, status: 'ACCEPTED', invitation_id: invitationId, project_id: projectId };
+  const pid = resolveProjectIdentifier(projectId);
+  const endpoint = pid
+    ? `/projects/${pid}/advisor-invitations/${invitationId}/accept`
+    : `/advisors/me/invitations/${invitationId}/accept`;
+
+  const remoteRes = await apiCall(endpoint, 'POST');
+  if (!remoteRes || typeof remoteRes !== 'object') {
+    throw new Error('Backend did not confirm invitation acceptance.');
+  }
+  clearApiCache();
+  return remoteRes;
 }
 
 /**
  * Submits authoritative advice for a project requirement (ADVICE-02 / ADV-API-01)
- * Persists to PostgreSQL backend and records audit logging only upon verified HTTP success.
- * Throws backend errors without local simulation when the live route fails.
+ * Requires backend-generated advice_id and throws errors cleanly without localStorage simulation.
  */
 export async function submitProjectAdvice(projectId, advicePayload) {
-  // Call authoritative backend endpoint POST /projects/{projectId}/advice
-  const backendRes = await apiCall(`/projects/${projectId}/advice`, 'POST', advicePayload);
-
-  // Authoritative backend persistence confirmed (HTTP 200/201)
-  const adviceId = backendRes?.advice_id || backendRes?.id || Date.now();
-  const createdRecord = {
-    advice_id: adviceId,
-    id: adviceId,
-    project_id: projectId,
-    title: advicePayload.title || 'Advisory Compliance Review',
-    advice_text: advicePayload.advice_text || '',
-    recommendation: advicePayload.recommendation || '',
-    assumptions: advicePayload.assumptions || 'No explicit assumptions.',
-    advice_status: advicePayload.advice_status || 'SUBMITTED',
-    display_status: 'Pending Review',
-    submitted_at: new Date().toISOString(),
-    advisor_name: advicePayload.advisor_name || 'Robert Downey',
-    advisor_organization: advicePayload.advisor_organization || 'Regulatory Advisory',
-    source_links: advicePayload.source_links || [],
-    ...backendRes,
-  };
-
-  try {
-    const key = `finreg_project_advice_${projectId}`;
-    const raw = localStorage.getItem(key);
-    const list = raw ? JSON.parse(raw) : [];
-    list.unshift(createdRecord);
-    localStorage.setItem(key, JSON.stringify(list));
-
-    const globalRaw = localStorage.getItem('finreg_advisor_reviews');
-    const globalList = globalRaw ? JSON.parse(globalRaw) : [];
-    globalList.unshift(createdRecord);
-    localStorage.setItem('finreg_advisor_reviews', JSON.stringify(globalList));
-  } catch (_) {}
-
-  // Record audit log for advice submission (DEF-12 & ADVICE-02)
-  if (recordAdminAuditLog) {
-    recordAdminAuditLog({
-      action: 'ADVICE_SUBMITTED',
-      event_type: 'Advisor Review',
-      eventCategory: 'Advisory Workflow',
-      user: advicePayload.advisor_email || 'doomsday@gmail.com',
-      actor_email: advicePayload.advisor_email || 'doomsday@gmail.com',
-      affectedResource: `Project #${projectId}`,
-      description: `Authoritative advice submitted for "${createdRecord.title}" on Project #${projectId}.`,
-      status: 'SUCCESS',
-      result: 'Success',
-      relevantDetails: (advicePayload.advice_text || '').slice(0, 80) + '...',
-    });
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    throw new Error('A valid active project identifier is required to submit advice.');
   }
 
-  return backendRes || createdRecord;
-}
+  const backendRes = await apiCall(`/projects/${pid}/advice`, 'POST', advicePayload);
+  const numericId = parseNumericAdviceId(backendRes?.advice_id ?? backendRes?.id);
+  if (!backendRes || numericId === null) {
+    const invalidErr = new Error('Backend did not return a valid persisted advice ID.');
+    invalidErr.status = 502;
+    invalidErr.code = 'INVALID_ADVICE_RESPONSE';
+    throw invalidErr;
+  }
 
-function isAdvisorConnectionFailure(err) {
-  if (!err) return false;
-  const msg = (err.message || '').toLowerCase();
-  return (
-    msg.includes('failed to fetch') ||
-    msg.includes('networkerror') ||
-    msg.includes('connection refused') ||
-    msg.includes('network request failed') ||
-    err.name === 'TypeError'
-  );
+  clearApiCache();
+  return backendRes;
 }
 
 /**
- * Fetches authoritative advice submissions strictly from live backend GET /projects/{projectId}/advice.
- * Falls back to local cache only when backend is unreachable (offline mode).
+ * Fetches authoritative advice submissions for a project from PostgreSQL backend only.
  */
 export async function getProjectAdvice(projectId, statusFilter = null) {
-  if (!projectId) return [];
-  const endpoint = statusFilter
-    ? `/projects/${projectId}/advice?status=${encodeURIComponent(statusFilter)}`
-    : `/projects/${projectId}/advice`;
-
-  try {
-    const data = await apiCall(endpoint, 'GET');
-    return Array.isArray(data) ? data : [];
-  } catch (err) {
-    if (!isAdvisorConnectionFailure(err)) {
-      throw err;
-    }
-    try {
-      const key = `finreg_project_advice_${projectId}`;
-      const raw = localStorage.getItem(key);
-      const localList = raw ? JSON.parse(raw) : [];
-      return Array.isArray(localList) ? localList : [];
-    } catch (_) {
-      return [];
-    }
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    return [];
   }
+
+  const endpoint = statusFilter
+    ? `/projects/${pid}/advice?status=${encodeURIComponent(statusFilter)}`
+    : `/projects/${pid}/advice`;
+  const data = await apiCall(endpoint, 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    throw new Error('Backend returned an invalid project advice list.');
+  }
+  return data;
 }
 
 /**
  * Updates advisory review or status transition: PATCH /projects/{projectId}/advice/{adviceId}
  * (ADV-STATUS-02: Propagates backend errors without simulating client success on 404/failure)
  */
-export async function updateProjectAdvice(projectId, adviceId, payload) {
-  const result = await apiCall(`/projects/${projectId}/advice/${adviceId}`, 'PATCH', payload);
+export function parseNumericAdviceId(rawId) {
+  if (rawId === null || rawId === undefined) return null;
+  if (typeof rawId === 'number') {
+    return Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+  }
+  const str = String(rawId).trim();
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return num > 0 ? num : null;
+  }
+  const match = /^ADV-(\d+)$/i.exec(str);
+  if (match) {
+    const num = Number(match[1]);
+    return num > 0 ? num : null;
+  }
+  return null;
+}
 
-  // Synchronize local cache only upon verified backend success
-  try {
-    const key = `finreg_project_advice_${projectId}`;
-    const raw = localStorage.getItem(key);
-    if (raw) {
-      const list = JSON.parse(raw).map((item) =>
-        String(item.advice_id || item.id) === String(adviceId)
-          ? { ...item, ...payload, display_status: payload.advice_status === 'REVIEWED' ? 'Accepted' : 'Pending Review' }
-          : item
-      );
-      localStorage.setItem(key, JSON.stringify(list));
+/**
+ * Fetches authoritative project advice records directly from PostgreSQL backend.
+ * Never merges synthetic localStorage records or hides auth/revocation/network failures.
+ */
+export async function getAuthoritativeProjectAdvices(projectId) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    const err = new Error('A valid active project identifier is required.');
+    err.status = 422;
+    err.code = 'PROJECT_REQUIRED';
+    throw err;
+  }
+  const data = await apiCall(`/projects/${pid}/advice`, 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    const err = new Error('Backend returned an invalid project advice list.');
+    err.status = 502;
+    err.code = 'INVALID_ADVICE_RESPONSE';
+    throw err;
+  }
+  return data;
+}
+
+/**
+ * Fetches authoritative active project members directly from PostgreSQL backend.
+ * Propagates 401/403/404/503/network errors cleanly.
+ */
+export async function getAuthoritativeProjectMembers(projectId) {
+  const pid = resolveProjectIdentifier(projectId);
+  if (!pid) {
+    return [];
+  }
+  const data = await apiCall(`/projects/${pid}/members`, 'GET', null, { cacheBust: true });
+  if (!Array.isArray(data)) {
+    const err = new Error('Backend returned an invalid project membership list.');
+    err.status = 502;
+    err.code = 'INVALID_MEMBERSHIP_RESPONSE';
+    throw err;
+  }
+  return data;
+}
+
+/**
+ * Validates advice records strictly against the active project and active project members.
+ */
+export function filterAuthorizedProjectAdvices(advices = [], activeProject = null, members = []) {
+  if (!Array.isArray(advices)) return [];
+  const numericProjectId =
+    typeof activeProject === 'object' && activeProject !== null
+      ? Number(activeProject.project_id)
+      : /^\d+$/.test(String(activeProject ?? '').trim())
+      ? Number(activeProject)
+      : null;
+
+  const revokedNames = new Set();
+  if (Array.isArray(members)) {
+    for (const m of members) {
+      if (!m || typeof m !== 'object') continue;
+      if (String(m.member_status || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+        const nm = String(m.full_name || m.name || '').trim().toLowerCase();
+        if (nm) revokedNames.add(nm);
+      }
     }
-  } catch (_) {}
+  }
 
-  return result || { success: true, advice_id: adviceId, ...payload };
+  return advices.filter((rec) => {
+    if (!rec || typeof rec !== 'object') return false;
+    const numericId = parseNumericAdviceId(rec.advice_id ?? rec.id);
+    if (numericId === null) return false;
+    if (numericProjectId !== null && Number.isFinite(numericProjectId) && Number(numericProjectId) > 0) {
+      if (rec.project_id !== undefined && rec.project_id !== null && Number(rec.project_id) !== numericProjectId) {
+        return false;
+      }
+    }
+    const advName = String(rec.advisor_name || '').trim().toLowerCase();
+    if (advName && revokedNames.has(advName)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export async function updateProjectAdvice(projectId, adviceId, payload) {
+  const pid = resolveProjectIdentifier(projectId);
+  const numericAdviceId = parseNumericAdviceId(adviceId);
+  if (!pid || numericAdviceId === null) {
+    throw new Error('A valid project identifier and backend advice ID are required.');
+  }
+  const result = await apiCall(`/projects/${pid}/advice/${numericAdviceId}`, 'PATCH', payload);
+  if (!result || typeof result !== 'object') {
+    throw new Error('Backend did not confirm advice status update.');
+  }
+  clearApiCache();
+  return result;
 }
 
 /**
  * Requests clarification on an advice record:
  * POST /projects/{projectId}/advice/{adviceId}/clarifications
- * Propagates backend errors rather than showing a false success toast.
  */
 export async function requestAdviceClarification(projectId, adviceId, payload) {
-  if (!projectId || !adviceId) {
+  const pid = resolveProjectIdentifier(projectId);
+  const numericAdviceId = parseNumericAdviceId(adviceId);
+  if (!pid || numericAdviceId === null) {
     throw new Error('Project ID and backend advice ID are required to request clarification.');
   }
   const message = (payload?.message || payload?.question || '').trim();
   if (message.length < 3) {
     throw new Error('Please enter a clarification question (minimum 3 characters).');
   }
-  return await apiCall(`/projects/${projectId}/advice/${adviceId}/clarifications`, 'POST', {
+  return await apiCall(`/projects/${pid}/advice/${numericAdviceId}/clarifications`, 'POST', {
     message,
     question: message,
     notes: message,
@@ -631,8 +446,10 @@ export async function requestAdviceClarification(projectId, adviceId, payload) {
  * GET /projects/{projectId}/advice/{adviceId}/clarifications
  */
 export async function getAdviceClarifications(projectId, adviceId) {
-  if (!projectId || !adviceId) return [];
-  const data = await apiCall(`/projects/${projectId}/advice/${adviceId}/clarifications`, 'GET');
+  const pid = resolveProjectIdentifier(projectId);
+  const numericAdviceId = parseNumericAdviceId(adviceId);
+  if (!pid || numericAdviceId === null) return [];
+  const data = await apiCall(`/projects/${pid}/advice/${numericAdviceId}/clarifications`, 'GET');
   if (Array.isArray(data)) return data;
   if (Array.isArray(data?.clarifications)) return data.clarifications;
   if (Array.isArray(data?.items)) return data.items;
@@ -644,7 +461,9 @@ export async function getAdviceClarifications(projectId, adviceId) {
  * POST /projects/{projectId}/advice/{adviceId}/clarifications/{clarificationId}/reply
  */
 export async function replyToAdviceClarification(projectId, adviceId, clarificationId, payload) {
-  if (!projectId || !adviceId || !clarificationId) {
+  const pid = resolveProjectIdentifier(projectId);
+  const numericAdviceId = parseNumericAdviceId(adviceId);
+  if (!pid || numericAdviceId === null || !clarificationId) {
     throw new Error('Project ID, advice ID, and clarification ID are required to reply.');
   }
   const replyText = (payload?.reply || payload?.message || payload?.response || '').trim();
@@ -652,7 +471,7 @@ export async function replyToAdviceClarification(projectId, adviceId, clarificat
     throw new Error('Please enter a clarification response (minimum 3 characters).');
   }
   return await apiCall(
-    `/projects/${projectId}/advice/${adviceId}/clarifications/${clarificationId}/reply`,
+    `/projects/${pid}/advice/${numericAdviceId}/clarifications/${clarificationId}/reply`,
     'POST',
     {
       reply: replyText,

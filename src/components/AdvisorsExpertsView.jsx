@@ -7,11 +7,13 @@ import {
   getProjectAdvisorInvitations,
   getProjectMembers,
 } from '../services/advisorService';
+import { formatApiErrorMessage, resolveProjectIdentifier } from '../services/api';
 
 // Master advisors list initialized to empty array (ready for live registered advisors / backend data)
 const DEFAULT_ADVISORS = [];
+const EMPTY_PROJECTS = [];
 
-export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, availableProjects = [], activeProject, currentUser }) {
+export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, availableProjects = EMPTY_PROJECTS, activeProject, currentUser }) {
   const [activeSubTab, setActiveSubTab] = useState('Find Advisors'); // 'Find Advisors' | 'My Invited Advisors'
   const [searchQuery, setSearchQuery] = useState('');
   const [expertiseFilter, setExpertiseFilter] = useState('All expertise');
@@ -40,11 +42,15 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
 
   // Master Advisors List loaded live from backend GET /advisors
   const [advisors, setAdvisors] = useState([]);
+  const [advisorsError, setAdvisorsError] = useState(null);
+
+  const targetProjectIdentifier = resolveProjectIdentifier(activeProject ?? projectOptions[0]);
 
   const fetchLiveAdvisors = useCallback(async () => {
     setIsRefreshing(true);
+    setAdvisorsError(null);
     try {
-      const pid = activeProject?.id || activeProject?.project_id || activeProject?.project_code || availableProjects[0]?.id || availableProjects[0]?.project_id;
+      const pid = targetProjectIdentifier;
       const [live, invites, members] = await Promise.all([
         getAdvisors(),
         pid ? getProjectAdvisorInvitations(pid).catch(() => []) : Promise.resolve([]),
@@ -142,10 +148,12 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
       }
     } catch (err) {
       console.warn('[AdvisorsExpertsView] Failed to fetch advisors:', err.message);
+      setAdvisors([]);
+      setAdvisorsError(formatApiErrorMessage(err, 'advisor directory'));
     } finally {
       setIsRefreshing(false);
     }
-  }, [activeProject, availableProjects]);
+  }, [targetProjectIdentifier]);
 
   useEffect(() => {
     fetchLiveAdvisors();
@@ -249,9 +257,9 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
       await fetchLiveAdvisors();
     } catch (err) {
       console.warn('sendAdvisorInvitation failed:', err);
-      const errMsg = err.message || 'Backend API error';
+      const errMsg = formatApiErrorMessage(err, 'advisor invitation');
       setInviteModalError(
-        `Invitation rejected by server for project ${targetProjectId}: ${errMsg}. Do not retry until authorization is verified.`
+        `Invitation rejected by server for project ${targetProjectId}: ${errMsg}`
       );
       setToastMsg(`Invitation failed: ${errMsg}`);
       setTimeout(() => setToastMsg(null), 4000);
@@ -282,7 +290,7 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
       setTimeout(() => setToastMsg(null), 3000);
     } catch (e) {
       console.warn('cancelAdvisorInvitation failed:', e);
-      setToastMsg(`Failed to cancel invitation: ${e.message || 'Backend API error'}`);
+      setToastMsg(`Failed to cancel invitation: ${formatApiErrorMessage(e, 'cancel invitation')}`);
       setTimeout(() => setToastMsg(null), 4000);
     }
   };
@@ -596,6 +604,23 @@ export default function AdvisorsExpertsView({ isDarkMode, onInviteAdvisor, avail
           </div>
         </div>
       </div>
+
+      {/* Error Banner */}
+      {advisorsError && (
+        <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 animate-fadeIn">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{advisorsError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={fetchLiveAdvisors}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Sub-Tabs Row (Find Advisors | My Invited Advisors) */}
       <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-6 pt-2">

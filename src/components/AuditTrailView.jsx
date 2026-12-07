@@ -1,23 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Calendar, ChevronDown, X } from 'lucide-react';
 import { getAuditEvents } from '../services/auditService';
 import { getProjectAuditEvents } from '../services/projectService';
+import { formatApiErrorMessage, resolveProjectIdentifier } from '../services/api';
 
-export default function AuditTrailView({ isDarkMode, events = [], projectId, activeProject }) {
-  const [selectedEvent, setSelectedEvent] = useState(null);
+const EMPTY_EVENTS = [];
 
-  // Filter states
-  const [searchQuery, setSearchQuery] = useState('');
-  const [projectFilter, setProjectFilter] = useState('All projects');
-  const [roleFilter, setRoleFilter] = useState('All roles');
-  const [eventTypeFilter, setEventTypeFilter] = useState('All event types');
-  const [dateFilter, setDateFilter] = useState('');
-
-  // Master Audit Trail items
-  const [auditEvents, setAuditEvents] = useState(events);
-  const [auditError, setAuditError] = useState(null);
-
-  const normalizeAuditRow = (evt, idx, fallbackPid = null) => ({
+function normalizeAuditRow(evt, idx, fallbackPid = null) {
+  return {
     id: evt.id || evt.audit_event_id || evt.event_id || idx,
     dateTime: evt.dateTime || evt.timestamp || (evt.created_at ? new Date(evt.created_at).toLocaleString() : 'Recent'),
     user: evt.actor_email || evt.actor_name || evt.user_email || evt.user || 'system@finreg.internal',
@@ -34,43 +24,64 @@ export default function AuditTrailView({ isDarkMode, events = [], projectId, act
       evt.details ||
       evt.action ||
       'Project audit event logged.',
-  });
+  };
+}
+
+export default function AuditTrailView({ isDarkMode, events = EMPTY_EVENTS, projectId, activeProject }) {
+  const [selectedEvent, setSelectedEvent] = useState(null);
+
+  // Filter states
+  const [searchQuery, setSearchQuery] = useState('');
+  const [projectFilter, setProjectFilter] = useState('All projects');
+  const [roleFilter, setRoleFilter] = useState('All roles');
+  const [eventTypeFilter, setEventTypeFilter] = useState('All event types');
+  const [dateFilter, setDateFilter] = useState('');
+
+  // Master Audit Trail items
+  const [auditEvents, setAuditEvents] = useState(events);
+  const [auditError, setAuditError] = useState(null);
+
+  const targetPid = resolveProjectIdentifier(projectId ?? activeProject);
+  const externalEvents = Array.isArray(events) && events.length > 0 ? events : null;
+
+  const loadAuditTrail = useCallback(async (isMountedCheck = () => true) => {
+    setAuditError(null);
+    if (targetPid) {
+      try {
+        const data = await getProjectAuditEvents(targetPid);
+        if (!isMountedCheck()) return;
+        setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx, targetPid)) : []);
+      } catch (err) {
+        if (!isMountedCheck()) return;
+        setAuditEvents([]);
+        setAuditError(formatApiErrorMessage(err, 'project audit events'));
+      }
+      return;
+    }
+
+    if (externalEvents) {
+      setAuditEvents(externalEvents.map((evt, idx) => normalizeAuditRow(evt, idx)));
+      return;
+    }
+
+    try {
+      const data = await getAuditEvents(null);
+      if (!isMountedCheck()) return;
+      setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx)) : []);
+    } catch (err) {
+      if (!isMountedCheck()) return;
+      setAuditEvents([]);
+      setAuditError(formatApiErrorMessage(err, 'platform audit events'));
+    }
+  }, [targetPid, externalEvents]);
 
   useEffect(() => {
     let isMounted = true;
-    const targetPid = projectId || activeProject?.project_id || activeProject?.id || null;
-    setAuditError(null);
-
-    if (targetPid) {
-      getProjectAuditEvents(targetPid)
-        .then((data) => {
-          if (!isMounted) return;
-          setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx, targetPid)) : []);
-        })
-        .catch((err) => {
-          if (!isMounted) return;
-          setAuditEvents([]);
-          setAuditError(err?.message || 'Unable to load project audit events.');
-        });
-    } else if (events && events.length > 0) {
-      setAuditEvents(events.map((evt, idx) => normalizeAuditRow(evt, idx)));
-    } else {
-      getAuditEvents(null)
-        .then((data) => {
-          if (!isMounted) return;
-          setAuditEvents(Array.isArray(data) ? data.map((evt, idx) => normalizeAuditRow(evt, idx)) : []);
-        })
-        .catch((err) => {
-          if (!isMounted) return;
-          setAuditEvents([]);
-          setAuditError(err?.message || 'Unable to load platform audit events.');
-        });
-    }
-
+    loadAuditTrail(() => isMounted);
     return () => {
       isMounted = false;
     };
-  }, [events, projectId, activeProject]);
+  }, [loadAuditTrail]);
 
   const projectOptions = Array.from(
     new Set(auditEvents.map((e) => e.relatedProject).filter(Boolean))
@@ -116,8 +127,15 @@ export default function AuditTrailView({ isDarkMode, events = [], projectId, act
       </div>
 
       {auditError && (
-        <div className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-500 dark:text-rose-300 font-medium">
-          {auditError}
+        <div className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-500 dark:text-rose-300 font-medium flex flex-wrap items-center justify-between gap-3">
+          <span>{auditError}</span>
+          <button
+            type="button"
+            onClick={() => loadAuditTrail()}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
 

@@ -1,6 +1,4 @@
-import { apiCall, getToken } from './api';
-
-const BASE_API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
+import { apiCall, createApiError, downloadAuthenticatedFile } from './api';
 
 /**
  * Fetches curated regulatory library records via GET /regulatory-requirements
@@ -101,36 +99,71 @@ export async function uploadRegulatorySourceDocument(sourceId, file) {
 }
 
 /**
+ * Resolves the protected backend download endpoint for a regulatory source and
+ * fetches it with an authenticated Bearer token (never sending credentials to external URLs).
+ */
+export function resolveRegulatoryDownloadPath(sourceOrId) {
+  if (typeof sourceOrId === 'string') {
+    const trimmed = sourceOrId.trim();
+    if (!trimmed) {
+      throw createApiError({
+        message: 'Regulatory source identifier is required.',
+        status: 400,
+        code: 'INVALID_DOWNLOAD_SOURCE',
+      });
+    }
+    if (trimmed.startsWith('/')) {
+      return trimmed;
+    }
+    const clean = trimmed.replace(/^(SRC|REQ)-/i, '');
+    if (/^\d+$/.test(clean)) {
+      return `/regulatory/sources/${Number(clean)}/document`;
+    }
+    throw createApiError({
+      message: 'Only numeric backend regulatory source IDs or relative protected paths can be downloaded.',
+      status: 404,
+      code: 'NO_STORED_DOCUMENT',
+    });
+  }
+
+  if (typeof sourceOrId === 'number' && Number.isInteger(sourceOrId) && sourceOrId > 0) {
+    return `/regulatory/sources/${sourceOrId}/document`;
+  }
+
+  if (sourceOrId && typeof sourceOrId === 'object') {
+    const explicitPath = sourceOrId.documentDownloadUrl || sourceOrId.document_download_url;
+    if (typeof explicitPath === 'string' && explicitPath.trim()) {
+      return explicitPath.trim();
+    }
+    const rawId = sourceOrId.sourceId ?? sourceOrId.source_id ?? sourceOrId.id;
+    return resolveRegulatoryDownloadPath(rawId);
+  }
+
+  throw createApiError({
+    message: 'Regulatory source identifier is required.',
+    status: 400,
+    code: 'INVALID_DOWNLOAD_SOURCE',
+  });
+}
+
+export async function downloadRegulatorySourceDocument(
+  sourceOrId,
+  fallbackFilename = 'regulatory-source.pdf',
+  options = {}
+) {
+  const endpoint = resolveRegulatoryDownloadPath(sourceOrId);
+  const derivedName =
+    (typeof sourceOrId === 'object' && (sourceOrId?.documentName || sourceOrId?.document_name)) ||
+    fallbackFilename ||
+    'regulatory-source.pdf';
+  return await downloadAuthenticatedFile(endpoint, derivedName, options);
+}
+
+/**
  * Opens or downloads a stored regulatory source PDF via authenticated GET /regulatory/sources/{sourceId}/document
  */
 export async function openRegulatorySourceDocument(sourceId, download = false, fallbackFilename = 'regulatory-source.pdf') {
-  const token = getToken();
-  const res = await fetch(
-    `${BASE_API_URL}/regulatory/sources/${sourceId}/document?download=${download ? 'true' : 'false'}`,
-    {
-      method: 'GET',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    }
-  );
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const errJson = await res.json();
-      msg = errJson.detail || errJson.message || msg;
-    } catch (_) {}
-    throw new Error(msg);
-  }
-  const blob = await res.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  if (download) {
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = fallbackFilename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  } else {
-    window.open(blobUrl, '_blank', 'noopener,noreferrer');
-  }
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+  return await downloadRegulatorySourceDocument(sourceId, fallbackFilename, {
+    openInNewTab: !download,
+  });
 }

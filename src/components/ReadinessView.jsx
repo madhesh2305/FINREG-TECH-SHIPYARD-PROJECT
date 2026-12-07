@@ -1,30 +1,41 @@
-import React, { useState, useEffect } from 'react';
-import { ArrowRight } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { ArrowRight, AlertTriangle } from 'lucide-react';
 import { getProjectReadiness } from '../services/projectService';
+import { formatApiErrorMessage, resolveProjectIdentifier } from '../services/api';
 
-export default function ReadinessView({ isDarkMode, onOpenRelatedItem, items = [], activeProject }) {
+const EMPTY_ITEMS = [];
+
+export default function ReadinessView({ isDarkMode, onOpenRelatedItem, items = EMPTY_ITEMS, activeProject }) {
   const [readinessData, setReadinessData] = useState(null);
-  const targetProjectId = activeProject?.id || activeProject?.project_id || activeProject?.project_code;
+  const [readinessError, setReadinessError] = useState(null);
+  const targetProjectId = resolveProjectIdentifier(activeProject);
+
+  const loadReadiness = useCallback(async (isMountedCheck = () => true) => {
+    setReadinessError(null);
+    if (!targetProjectId) {
+      if (isMountedCheck()) setReadinessData(null);
+      return;
+    }
+    try {
+      const data = await getProjectReadiness(targetProjectId);
+      if (isMountedCheck() && data) {
+        setReadinessData(data);
+      }
+    } catch (err) {
+      if (isMountedCheck()) {
+        setReadinessData(null);
+        setReadinessError(formatApiErrorMessage(err, 'project readiness'));
+      }
+    }
+  }, [targetProjectId]);
 
   useEffect(() => {
     let isMounted = true;
-    if (!targetProjectId) {
-      setReadinessData(null);
-      return () => {
-        isMounted = false;
-      };
-    }
-    getProjectReadiness(targetProjectId)
-      .then((data) => {
-        if (isMounted && data) {
-          setReadinessData(data);
-        }
-      })
-      .catch(() => {});
+    loadReadiness(() => isMounted);
     return () => {
       isMounted = false;
     };
-  }, [targetProjectId, activeProject]);
+  }, [loadReadiness]);
 
   // Derived readiness items from live backend breakdown or props
   const readinessItems =
@@ -71,7 +82,7 @@ export default function ReadinessView({ isDarkMode, onOpenRelatedItem, items = [
 
   return (
     <div className="space-y-6 animate-fadeIn text-left relative">
-      {/* TOP HEADER SECTION MATCHING media_1791739750674_a1d6ca4d.png */}
+      {/* HEADER */}
       <div>
         <div className="text-[11px] font-mono tracking-widest text-slate-500 uppercase font-semibold mb-1">
           PROJECT READINESS
@@ -83,6 +94,22 @@ export default function ReadinessView({ isDarkMode, onOpenRelatedItem, items = [
           Project progress derived from underlying requirements, advice, decisions, and follow-up actions—not a compliance certificate.
         </p>
       </div>
+
+      {readinessError && (
+        <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 animate-fadeIn">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{readinessError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadReadiness()}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* OVERALL READINESS STATUS CARD */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#161619] p-6 sm:p-8 shadow-xl relative">

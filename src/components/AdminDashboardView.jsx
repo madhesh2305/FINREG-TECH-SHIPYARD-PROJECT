@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { logoutUser, getRegisteredUsers } from '../services/authService';
 import { getProjects, updateProjectStatus } from '../services/projectService';
+import { classifyApiError, formatApiErrorMessage } from '../services/api';
 import {
   getAdminStats,
   getAdminUsers,
@@ -42,6 +43,7 @@ import {
   getAdminAdvisorInvitations,
   provisionAdmin,
   getAdminAuditEvents,
+  downloadAdminRegulatorySourceDocument,
 } from '../services/adminService';
 import {
   getRegulatorySources,
@@ -50,8 +52,8 @@ import {
   rejectRegulatorySource,
   requestRegulatorySourceChanges,
   uploadRegulatorySourceDocument,
-  openRegulatorySourceDocument,
 } from '../services/regulatoryService';
+import { checkRAGHealth } from '../services/ragService';
 
 export default function AdminDashboardView({
   isDarkMode = true,
@@ -116,45 +118,65 @@ export default function AdminDashboardView({
   const [selectedStatusFilter, setSelectedStatusFilter] = useState('All statuses');
   const [deactivatingUser, setDeactivatingUser] = useState(null);
   const [showStatusRecordedBanner, setShowStatusRecordedBanner] = useState(false);
-  const [adminApiAuthError, setAdminApiAuthError] = useState(null);
+  const [adminApiError, setAdminApiError] = useState(null);
+
+  const mapAdminUserItem = (u, idx) => {
+    const rawRole = (u.platform_role || u.role || 'BUILDER').toUpperCase();
+    const roleDisplay = rawRole.includes('ADMIN')
+      ? 'Admin'
+      : rawRole.includes('ADVISOR')
+      ? 'Advisor'
+      : 'Builder';
+    const isActive = u.is_active !== false && u.status !== 'Inactive';
+    return {
+      id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : `USR-${String(idx + 1).padStart(3, '0')}`),
+      user_id: u.user_id || u.id,
+      name: u.full_name || u.name || 'User',
+      email: u.email || '',
+      role: roleDisplay,
+      platform_role: rawRole,
+      status: isActive ? 'Active' : 'Inactive',
+      is_active: isActive,
+      registered: (u.created_at || u.registered_at)
+        ? new Date(u.created_at || u.registered_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+        : 'Registration date unavailable',
+      lastLogin: (u.last_login_at || u.last_login)
+        ? new Date(u.last_login_at || u.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+        : 'Last login unavailable',
+    };
+  };
+
+  const mapAdminProjectItem = (p) => {
+    const isDis = (p.status || p.rawStatus || '').toUpperCase() === 'DISABLED';
+    return {
+      id: p.id || p.project_id || p.project_code,
+      name: p.name || p.project_name,
+      owner: p.owner || p.owner_name || 'Project Owner',
+      status: isDis ? 'Disabled' : (p.status || 'Active'),
+      rawStatus: isDis ? 'DISABLED' : (p.rawStatus || 'ACTIVE'),
+      statusColor: isDis
+        ? 'bg-slate-900 text-slate-400 border-amber-900/60'
+        : 'bg-[#281d11] text-amber-400 border-amber-800/50',
+      dotColor: isDis ? 'bg-slate-500' : 'bg-amber-400',
+      assignedAdvisors: p.assignedAdvisors || p.assigned_advisor || 'Assigned',
+      creationDate: p.creationDate || (p.created_at ? new Date(p.created_at).toLocaleDateString('en-GB') : 'Recently'),
+      lastActivity: p.lastActivity || (p.updated_at ? new Date(p.updated_at).toLocaleDateString('en-GB') : 'Recently'),
+      readiness: p.readiness || 'Active Review',
+      accessBoundary: p.accessBoundary || 'Platform isolation enforced.',
+    };
+  };
 
   // Reload live users from PostgreSQL and company-provisioned directory
   const reloadUsers = async () => {
     try {
       const list = await getAdminUsers();
       if (Array.isArray(list)) {
-        setUsers(
-          list.map((u, idx) => {
-            const rawRole = (u.platform_role || u.role || 'BUILDER').toUpperCase();
-            const roleDisplay = rawRole.includes('ADMIN')
-              ? 'Admin'
-              : rawRole.includes('ADVISOR')
-              ? 'Advisor'
-              : 'Builder';
-            const isActive = u.is_active !== false && u.status !== 'Inactive';
-            return {
-              id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : `USR-${String(idx + 1).padStart(3, '0')}`),
-              user_id: u.user_id || u.id,
-              name: u.full_name || u.name || 'User',
-              email: u.email || '',
-              role: roleDisplay,
-              platform_role: rawRole,
-              status: isActive ? 'Active' : 'Inactive',
-              is_active: isActive,
-              registered: (u.created_at || u.registered_at)
-                ? new Date(u.created_at || u.registered_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                : 'Registration date unavailable',
-              lastLogin: (u.last_login_at || u.last_login)
-                ? new Date(u.last_login_at || u.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                : 'Last login unavailable',
-            };
-          })
-        );
+        setUsers(list.map(mapAdminUserItem));
       }
     } catch (err) {
       console.warn('[AdminDashboardView] reloadUsers error:', err);
       setUsers([]);
-      setAdminApiAuthError(err?.message || 'Live Admin API request failed.');
+      setAdminApiError((prev) => prev || classifyApiError(err, 'admin user directory'));
     }
   };
 
@@ -163,32 +185,12 @@ export default function AdminDashboardView({
     try {
       const data = await getProjects();
       if (Array.isArray(data)) {
-        setProjectsList(
-          data.map((p) => {
-            const isDis = (p.status || p.rawStatus || '').toUpperCase() === 'DISABLED';
-            return {
-              id: p.id || p.project_id || p.project_code,
-              name: p.name || p.project_name,
-              owner: p.owner || p.owner_name || 'Project Owner',
-              status: isDis ? 'Disabled' : (p.status || 'Active'),
-              rawStatus: isDis ? 'DISABLED' : (p.rawStatus || 'ACTIVE'),
-              statusColor: isDis
-                ? 'bg-slate-900 text-slate-400 border-amber-900/60'
-                : 'bg-[#281d11] text-amber-400 border-amber-800/50',
-              dotColor: isDis ? 'bg-slate-500' : 'bg-amber-400',
-              assignedAdvisors: p.assignedAdvisors || p.assigned_advisor || 'Assigned',
-              creationDate: p.creationDate || (p.created_at ? new Date(p.created_at).toLocaleDateString('en-GB') : 'Recently'),
-              lastActivity: p.lastActivity || (p.updated_at ? new Date(p.updated_at).toLocaleDateString('en-GB') : 'Recently'),
-              readiness: p.readiness || 'Active Review',
-              accessBoundary: p.accessBoundary || 'Platform isolation enforced.',
-            };
-          })
-        );
+        setProjectsList(data.map(mapAdminProjectItem));
       }
     } catch (err) {
       console.warn('[AdminDashboardView] reloadProjects error:', err);
       setProjectsList([]);
-      setAdminApiAuthError((prev) => prev || `Failed to load projects: ${err?.message || 'Backend API error'}`);
+      setAdminApiError((prev) => prev || classifyApiError(err, 'admin project oversight'));
     }
   };
 
@@ -214,7 +216,7 @@ export default function AdminDashboardView({
       await reloadUsers();
       await fetchAdminAuditLogsData();
     } catch (err) {
-      showToast(`Failed to deactivate user: ${err.message || 'API error'}`);
+      showToast(`Failed to deactivate user: ${formatApiErrorMessage(err, 'user deactivation')}`);
     }
   };
 
@@ -245,7 +247,7 @@ export default function AdminDashboardView({
       await reloadUsers();
       await fetchAdminAuditLogsData();
     } catch (err) {
-      showToast(`Failed to update status: ${err.message || 'API error'}`);
+      showToast(`Failed to update status: ${formatApiErrorMessage(err, 'user status update')}`);
     }
   };
 
@@ -263,7 +265,7 @@ export default function AdminDashboardView({
       await reloadUsers();
       await fetchAdminAuditLogsData();
     } catch (err) {
-      showToast(`Provisioning failed: ${err.message || 'API error'}`);
+      showToast(`Provisioning failed: ${formatApiErrorMessage(err, 'administrator provisioning')}`);
     } finally {
       setIsSubmittingProvision(false);
     }
@@ -281,7 +283,7 @@ export default function AdminDashboardView({
       await reloadUsers();
       await fetchAdminAuditLogsData();
     } catch (err) {
-      showToast(`Failed to update role: ${err.message || 'API error'}`);
+      showToast(`Failed to update role: ${formatApiErrorMessage(err, 'user role update')}`);
     } finally {
       setIsSubmittingRoleChange(false);
     }
@@ -298,7 +300,7 @@ export default function AdminDashboardView({
       setDisablingProject(null);
       await reloadProjects();
     } catch (err) {
-      showToast(`Failed to disable project: ${err.message || 'API error'}`);
+      showToast(`Failed to disable project: ${formatApiErrorMessage(err, 'project disable')}`);
     } finally {
       setIsDisablingProject(false);
     }
@@ -312,7 +314,7 @@ export default function AdminDashboardView({
       showToast(`Project ${project.name || pid} has been re-activated.`);
       await reloadProjects();
     } catch (err) {
-      showToast(`Failed to activate project: ${err.message || 'API error'}`);
+      showToast(`Failed to activate project: ${formatApiErrorMessage(err, 'project activation')}`);
     }
   };
 
@@ -441,7 +443,7 @@ export default function AdminDashboardView({
       const mapped = (Array.isArray(data) ? data : []).map(mapRegulatorySourceItem);
       setRegulatorySources(mapped);
     } catch (err) {
-      setRegulatorySourcesError(err?.message || 'Unable to load regulatory sources from backend.');
+      setRegulatorySourcesError(formatApiErrorMessage(err, 'regulatory sources'));
     } finally {
       setRegulatorySourcesLoading(false);
     }
@@ -466,12 +468,39 @@ export default function AdminDashboardView({
       fetchAdminAuditLogsData();
       showToast(`Source updated to ${newStatus}`);
     } catch (err) {
-      showToast(err?.message || `Failed to update source to ${newStatus}`);
+      showToast(formatApiErrorMessage(err, `source ${newStatus.toLowerCase()}`));
     }
   };
 
-  // Platform Telemetry services initialized to empty array (ready for live backend infrastructure monitoring)
+  // Platform Telemetry services initialized to empty array (loaded lazily on Platform Health tab)
   const [platformServices, setPlatformServices] = useState([]);
+
+  useEffect(() => {
+    if (activeTab !== 'Platform Health') return;
+    let mounted = true;
+    checkRAGHealth()
+      .then((health) => {
+        if (!mounted) return;
+        setPlatformServices([
+          {
+            tag: 'API:8000',
+            status: health?.gatewayOnline
+              ? 'Backend API Gateway reachable'
+              : (health?.error || 'Backend API Gateway unreachable'),
+          },
+          {
+            tag: 'RAG:8001',
+            status: health?.isOnline
+              ? `AI / RAG Microservice (${health?.status || 'online'})`
+              : (health?.error || 'AI / RAG Microservice offline or unreachable'),
+          },
+        ]);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab]);
 
   const handleAddSource = async (e) => {
     e?.preventDefault();
@@ -531,7 +560,7 @@ export default function AdminDashboardView({
       });
       showToast('Regulatory source saved as Pending Validation');
     } catch (err) {
-      showToast(err?.message || 'Failed to add regulatory source');
+      showToast(formatApiErrorMessage(err, 'regulatory source creation'));
     } finally {
       setIsAddingSource(false);
     }
@@ -613,7 +642,7 @@ export default function AdminDashboardView({
     } catch (err) {
       console.warn('[AdminDashboardView] fetchRolesData error:', err.message);
       setRolesList([]);
-      setAdminApiAuthError((prev) => prev || `Failed to load platform roles: ${err?.message || 'Backend API error'}`);
+      setAdminApiError((prev) => prev || classifyApiError(err, 'platform roles'));
     }
   };
 
@@ -647,7 +676,7 @@ export default function AdminDashboardView({
     } catch (err) {
       console.warn('[AdminDashboardView] fetchAdminInvitationsData error:', err.message);
       setAdvisorInvitationsList([]);
-      setAdminApiAuthError((prev) => prev || `Failed to load advisor invitations: ${err?.message || 'Backend API error'}`);
+      setAdminApiError((prev) => prev || classifyApiError(err, 'advisor invitations'));
     }
   };
 
@@ -683,7 +712,7 @@ export default function AdminDashboardView({
     } catch (err) {
       console.warn('[AdminDashboardView] fetchAdminAuditLogsData error:', err.message);
       setAuditLogsList([]);
-      setAdminApiAuthError((prev) => prev || `Failed to load audit events: ${err?.message || 'Backend API error'}`);
+      setAdminApiError((prev) => prev || classifyApiError(err, 'admin audit logs'));
     }
   };
 
@@ -699,90 +728,50 @@ export default function AdminDashboardView({
     }
   }, [auditLogActionTypeFilter, activeTab]);
 
+  const fetchAdminData = async () => {
+    setAdminApiError(null);
+    try {
+      const [statsData, usersData, projectsData] = await Promise.allSettled([
+        getAdminStats(),
+        getAdminUsers(),
+        getProjects(),
+      ]);
+
+      if (statsData.status === 'fulfilled' && statsData.value) {
+        setAdminStats(statsData.value);
+      } else if (statsData.status === 'rejected') {
+        setAdminApiError((prev) => prev || classifyApiError(statsData.reason, 'admin statistics'));
+      }
+
+      if (usersData.status === 'fulfilled' && Array.isArray(usersData.value)) {
+        setUsers(usersData.value.map(mapAdminUserItem));
+      } else if (usersData.status === 'rejected') {
+        setUsers([]);
+        setAdminApiError((prev) => prev || classifyApiError(usersData.reason, 'admin user directory'));
+      }
+
+      if (projectsData.status === 'fulfilled' && Array.isArray(projectsData.value)) {
+        setProjectsList(projectsData.value.map(mapAdminProjectItem));
+      } else if (projectsData.status === 'rejected') {
+        setProjectsList([]);
+        setAdminApiError((prev) => prev || classifyApiError(projectsData.reason, 'admin project oversight'));
+      }
+
+      await fetchRolesData();
+      await fetchAdminInvitationsData();
+      await fetchAdminAuditLogsData();
+    } catch (err) {
+      console.warn('[AdminDashboardView] Live admin data fetch error:', err.message);
+      setAdminApiError((prev) => prev || classifyApiError(err, 'admin workspace'));
+    }
+  };
+
   // Live admin metrics and users fetch from PostgreSQL backend
   useEffect(() => {
     let isMounted = true;
-    async function fetchAdminData() {
-      try {
-        const [statsData, usersData, projectsData] = await Promise.allSettled([
-          getAdminStats(),
-          getAdminUsers(),
-          getProjects(),
-        ]);
-
-        if (!isMounted) return;
-
-        if (statsData.status === 'fulfilled' && statsData.value) {
-          setAdminStats(statsData.value);
-        }
-
-        if (usersData.status === 'fulfilled' && Array.isArray(usersData.value)) {
-          setUsers(
-            usersData.value.map((u, idx) => {
-              const rawRole = (u.platform_role || u.role || 'BUILDER').toUpperCase();
-              const roleDisplay = rawRole.includes('ADMIN')
-                ? 'Admin'
-                : rawRole.includes('ADVISOR')
-                ? 'Advisor'
-                : 'Builder';
-              const isActive = u.is_active !== false && u.status !== 'Inactive';
-              return {
-                id: u.id || (u.user_id ? `USR-${String(u.user_id).padStart(3, '0')}` : `USR-${String(idx + 1).padStart(3, '0')}`),
-                user_id: u.user_id || u.id,
-                name: u.full_name || u.name || 'User',
-                email: u.email || '',
-                role: roleDisplay,
-                platform_role: rawRole,
-                status: isActive ? 'Active' : 'Inactive',
-                is_active: isActive,
-                registered: (u.created_at || u.registered_at)
-                  ? new Date(u.created_at || u.registered_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Registration date unavailable',
-                lastLogin: (u.last_login_at || u.last_login)
-                  ? new Date(u.last_login_at || u.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Last login unavailable',
-              };
-            })
-          );
-        } else {
-          await reloadUsers();
-        }
-
-        if (projectsData.status === 'fulfilled' && Array.isArray(projectsData.value) && projectsData.value.length > 0) {
-          setProjectsList(
-            projectsData.value.map((p) => {
-              const isDis = (p.status || p.rawStatus || '').toUpperCase() === 'DISABLED';
-              return {
-                id: p.id || p.project_id || p.project_code,
-                name: p.name || p.project_name,
-                owner: p.owner || p.owner_name || 'Project Owner',
-                status: isDis ? 'Disabled' : (p.status || 'Active'),
-                rawStatus: isDis ? 'DISABLED' : (p.rawStatus || 'ACTIVE'),
-                statusColor: isDis
-                  ? 'bg-slate-900 text-slate-400 border-amber-900/60'
-                  : 'bg-[#281d11] text-amber-400 border-amber-800/50',
-                dotColor: isDis ? 'bg-slate-500' : 'bg-amber-400',
-                assignedAdvisors: p.assignedAdvisors || p.assigned_advisor || 'Assigned',
-                creationDate: p.creationDate || (p.created_at ? new Date(p.created_at).toLocaleDateString('en-GB') : 'Recently'),
-                lastActivity: p.lastActivity || (p.updated_at ? new Date(p.updated_at).toLocaleDateString('en-GB') : 'Recently'),
-                readiness: p.readiness || 'Active Review',
-                accessBoundary: p.accessBoundary || 'Platform isolation enforced.',
-              };
-            })
-          );
-        } else {
-          await reloadProjects();
-        }
-
-        await fetchRolesData();
-        await fetchAdminInvitationsData();
-        await fetchAdminAuditLogsData();
-      } catch (err) {
-        console.warn('[AdminDashboardView] Live admin data fetch error:', err.message);
-      }
+    if (isMounted) {
+      fetchAdminData();
     }
-
-    fetchAdminData();
     return () => {
       isMounted = false;
     };
@@ -990,8 +979,8 @@ export default function AdminDashboardView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      logoutUser();
+                    onClick={async () => {
+                      await logoutUser();
                       if (onSignOut) onSignOut();
                     }}
                     className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-950/30 rounded-md cursor-pointer transition-colors"
@@ -1087,8 +1076,8 @@ export default function AdminDashboardView({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  logoutUser();
+                onClick={async () => {
+                  await logoutUser();
                   if (onSignOut) onSignOut();
                 }}
                 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-amber-400 cursor-pointer transition-colors pt-1"
@@ -1102,27 +1091,40 @@ export default function AdminDashboardView({
 
         {/* MAIN CONTENT AREA */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full">
-          {/* AUTH-01: Admin API Authentication Failure Alert Banner */}
-          {adminApiAuthError && (
+          {/* Admin API Service / Auth Error Alert Banner */}
+          {adminApiError && (
             <div className="mb-6 p-4 rounded-xl border border-rose-800/80 bg-rose-950/40 text-rose-200 text-xs sm:text-sm flex items-start justify-between gap-3 animate-fadeIn">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
                 <div>
                   <p className="font-bold text-rose-300">
-                    Admin API Authentication Notice (HTTP 401 Unauthorized)
+                    {adminApiError.title || 'Admin Service Error'}
+                    {adminApiError.status ? ` (HTTP ${adminApiError.status})` : ''}
                   </p>
                   <p className="text-slate-300 text-xs mt-0.5 leading-relaxed">
-                    {adminApiAuthError} — Backend endpoints (/api/v1/admin/*) require an authenticated Administrator database account and valid JWT token. Showing local prototype data until live backend authentication succeeds.
+                    {adminApiError.message}
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setAdminApiAuthError(null)}
-                className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
-              >
-                Dismiss
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    fetchAdminData();
+                    fetchAdminRegulatorySources();
+                  }}
+                  className="text-xs bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer px-2.5 py-1 rounded"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminApiError(null)}
+                  className="text-xs text-rose-400 hover:text-white cursor-pointer px-2 py-1 rounded border border-rose-800/60"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -1132,7 +1134,7 @@ export default function AdminDashboardView({
               {/* Header Titles matching Image 1 */}
               <div>
                 <span className="text-[11px] font-mono font-bold tracking-widest text-slate-500 uppercase block mb-1">
-                  GLOBAL ADMIN · PROTOTYPE DATA
+                  GLOBAL ADMIN · PLATFORM GOVERNANCE
                 </span>
                 <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
                   Welcome, Administrator
@@ -2054,9 +2056,13 @@ export default function AdminDashboardView({
                                   e.stopPropagation();
                                   if (src.hasStoredDocument) {
                                     try {
-                                      await openRegulatorySourceDocument(src.id, false, src.documentName || 'regulatory-source.pdf');
+                                      await downloadAdminRegulatorySourceDocument(
+                                        src.id,
+                                        src.documentName || 'regulatory-source.pdf',
+                                        { openInNewTab: true }
+                                      );
                                     } catch (err) {
-                                      showToast(err?.message || 'Unable to open stored document');
+                                      showToast(formatApiErrorMessage(err, 'Unable to open stored document'));
                                     }
                                   } else if (src.officialUrl) {
                                     window.open(src.officialUrl, '_blank', 'noopener,noreferrer');
@@ -2159,10 +2165,10 @@ export default function AdminDashboardView({
                     <p className="text-xs sm:text-sm text-slate-400 font-normal leading-relaxed">
                       Authorized platform audit events cannot be edited or deleted through the Admin interface.
                     </p>
-                    {adminApiAuthError && (
+                    {adminApiError && (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-950/60 text-amber-300 border border-amber-800/60">
                         <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-                        Local Session Events (Backend stream requires admin authentication 401)
+                        Backend audit stream unavailable ({adminApiError.title})
                       </span>
                     )}
                   </div>
@@ -2330,7 +2336,11 @@ export default function AdminDashboardView({
                     Platform Services
                   </span>
                   <p className="text-2xl sm:text-3xl font-mono text-white mt-3 mb-1">
-                    {platformServices.length > 0 ? 'Operational' : '--'}
+                    {platformServices.length > 0
+                      ? platformServices.every((s) => !/unreachable|offline|error/i.test(String(s.status || '')))
+                        ? 'Operational'
+                        : 'Degraded'
+                      : '--'}
                   </p>
                   <span className="text-xs text-slate-500 block">
                     {platformServices.length > 0 ? `${platformServices.length} active services` : 'Awaiting telemetry feed'}
@@ -2575,8 +2585,8 @@ export default function AdminDashboardView({
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    logoutUser();
+                  onClick={async () => {
+                    await logoutUser();
                     if (onSignOut) onSignOut();
                   }}
                   className="px-5 py-2 rounded-md bg-[#231416] border border-rose-800/80 text-rose-300 hover:bg-rose-950/60 hover:text-rose-200 text-xs sm:text-sm font-semibold transition-colors cursor-pointer shadow-sm"
@@ -3259,13 +3269,13 @@ export default function AdminDashboardView({
                   onClick={async () => {
                     if (inspectingSource.hasStoredDocument) {
                       try {
-                        await openRegulatorySourceDocument(
+                        await downloadAdminRegulatorySourceDocument(
                           inspectingSource.id,
-                          false,
-                          inspectingSource.documentName || 'regulatory-source.pdf'
+                          inspectingSource.documentName || 'regulatory-source.pdf',
+                          { openInNewTab: true }
                         );
                       } catch (err) {
-                        showToast(err?.message || 'Unable to open stored document');
+                        showToast(formatApiErrorMessage(err, 'document download'));
                       }
                     } else if (inspectingSource.officialUrl) {
                       window.open(inspectingSource.officialUrl, '_blank', 'noopener,noreferrer');

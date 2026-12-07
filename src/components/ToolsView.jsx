@@ -22,11 +22,14 @@ import {
   updateProjectTool,
   removeProjectTool,
 } from '../services/toolService';
+import { formatApiErrorMessage } from '../services/api';
+
+const EMPTY_PROJECTS = [];
 
 export default function ToolsView({
   isDarkMode = true,
   activeProject = null,
-  projects = [],
+  projects = EMPTY_PROJECTS,
   currentUser = null,
   onSelectProject = null,
 }) {
@@ -80,22 +83,22 @@ export default function ToolsView({
         setToolsList(Array.isArray(catalogueResult.value) ? catalogueResult.value : []);
       } else {
         setToolsList([]);
-        errorMessages.push(catalogueResult.reason?.message || 'Failed to load curated tools catalogue.');
+        errorMessages.push(formatApiErrorMessage(catalogueResult.reason, 'tools directory'));
       }
 
       if (projectToolsResult.status === 'fulfilled') {
         setProjectTools(Array.isArray(projectToolsResult.value) ? projectToolsResult.value : []);
       } else {
         setProjectTools([]);
-        errorMessages.push(projectToolsResult.reason?.message || 'Failed to load project tools.');
+        errorMessages.push(formatApiErrorMessage(projectToolsResult.reason, 'project tools'));
       }
 
       if (errorMessages.length > 0) {
-        setToolsError(errorMessages.join(' · '));
+        setToolsError(Array.from(new Set(errorMessages)).join(' · '));
       }
     } catch (err) {
       console.warn('[ToolsView] Error loading tools data:', err);
-      setToolsError(err?.message || 'Failed to load tools from backend.');
+      setToolsError(formatApiErrorMessage(err, 'tools service'));
       setToolsList([]);
       setProjectTools([]);
     } finally {
@@ -226,7 +229,7 @@ export default function ToolsView({
       showToast(`Tool "${tool.name}" recorded for ${effectiveProject?.name || currentProjectId}!`);
     } catch (err) {
       console.warn('[ToolsView] Failed to add tool to project:', err);
-      const msg = err?.message || 'Backend API error';
+      const msg = formatApiErrorMessage(err, 'adding project tool');
       setToolsError(`Failed to record "${tool.name}" for project ${currentProjectId}: ${msg}`);
       showToast(`Error adding "${tool.name}": ${msg}`);
     } finally {
@@ -264,7 +267,7 @@ export default function ToolsView({
       showToast(`Updated "${tool.name}" notes and usage status.`);
     } catch (err) {
       console.warn('[ToolsView] Failed to update project tool:', err);
-      const msg = err?.message || 'Backend API error';
+      const msg = formatApiErrorMessage(err, 'updating project tool');
       setToolsError(`Failed to update "${tool.name}" for project ${currentProjectId}: ${msg}`);
       showToast(`Error updating "${tool.name}": ${msg}`);
     } finally {
@@ -296,7 +299,7 @@ export default function ToolsView({
       showToast(`Tool "${tool.name}" removed from ${effectiveProject?.name || currentProjectId}.`);
     } catch (err) {
       console.warn('[ToolsView] Failed to remove tool from project:', err);
-      const msg = err?.message || 'Backend API error';
+      const msg = formatApiErrorMessage(err, 'removing project tool');
       setToolsError(`Failed to remove "${tool.name}": ${msg}`);
       showToast(`Error removing "${tool.name}": ${msg}`);
     } finally {

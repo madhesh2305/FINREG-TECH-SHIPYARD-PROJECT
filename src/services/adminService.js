@@ -1,5 +1,6 @@
 import { apiCall } from './api';
 import { getLocalAccounts, saveLocalAccount } from './authService';
+import { downloadRegulatorySourceDocument } from './regulatoryService';
 
 const ROLE_OVERRIDES_KEY = 'finreg_admin_role_overrides';
 const STATUS_OVERRIDES_KEY = 'finreg_admin_status_overrides';
@@ -384,7 +385,7 @@ export function recordAdminAuditLog(event) {
  * Fetches platform-wide administrative statistics via GET /admin/stats
  */
 export async function getAdminStats() {
-  const stats = await apiCall('/admin/stats', 'GET');
+  const stats = await apiCall('/admin/stats', 'GET', null, { cacheBust: true });
   if (stats && typeof stats.total_users === 'number') {
     return stats;
   }
@@ -422,7 +423,7 @@ export async function getAdminUsers(roleFilter = null, statusFilter = null) {
   if (roleFilter && roleFilter !== 'All roles') url += `role=${roleFilter.toUpperCase()}&`;
   if (statusFilter && statusFilter !== 'All statuses') url += `status=${statusFilter.toUpperCase()}&`;
   const cleanUrl = url.replace(/[?&]$/, '');
-  const data = await apiCall(cleanUrl, 'GET');
+  const data = await apiCall(cleanUrl, 'GET', null, { cacheBust: true });
   const remoteUsers = Array.isArray(data) ? data : (Array.isArray(data?.users) ? data.users : []);
 
   const allUsers = remoteUsers.map((u) => {
@@ -489,7 +490,7 @@ export async function updateUserStatus(userId, status, userEmail = null) {
  * Fetches roles and permissions definitions exclusively via GET /admin/roles
  */
 export async function getRolesPermissions() {
-  const data = await apiCall('/admin/roles', 'GET');
+  const data = await apiCall('/admin/roles', 'GET', null, { cacheBust: true });
   if (Array.isArray(data)) return data;
   if (data?.roles && Array.isArray(data.roles)) return data.roles;
   return [];
@@ -518,7 +519,7 @@ export async function getAdminAdvisorInvitations(status = null) {
     status && status !== 'All statuses'
       ? `/admin/advisor-invitations?status=${status.toUpperCase()}`
       : `/admin/advisor-invitations`;
-  const data = await apiCall(url, 'GET');
+  const data = await apiCall(url, 'GET', null, { cacheBust: true });
   return Array.isArray(data) ? data : (data?.invitations || []);
 }
 
@@ -575,7 +576,7 @@ export async function getAdminAuditEvents(eventType = null) {
     eventType && eventType !== 'All events' && eventType !== 'All event types' && eventType !== 'All action types'
       ? `/admin/audit-events?event_type=${encodeURIComponent(eventType)}`
       : `/admin/audit-events`;
-  const data = await apiCall(url, 'GET');
+  const data = await apiCall(url, 'GET', null, { cacheBust: true });
   const remoteEvents = Array.isArray(data) ? data : (Array.isArray(data?.events) ? data.events : []);
 
   // Sort chronological descending (most recent first)
@@ -602,4 +603,15 @@ export async function getAdminAuditEvents(eventType = null) {
   }
 
   return remoteEvents;
+}
+
+/**
+ * Downloads a protected regulatory source document from the backend using Bearer authentication.
+ */
+export async function downloadAdminRegulatorySourceDocument(
+  sourceOrId,
+  fallbackFilename = 'regulatory-source.pdf',
+  options = {}
+) {
+  return await downloadRegulatorySourceDocument(sourceOrId, fallbackFilename, options);
 }

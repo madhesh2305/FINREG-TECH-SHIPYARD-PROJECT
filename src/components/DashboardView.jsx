@@ -19,7 +19,11 @@ import {
   updateProjectStatus,
   downloadProjectAttachment,
   openProjectAttachment,
+  deriveAttachmentVisibility,
+  getAttachmentLifecycleInfo,
+  isSyntheticAttachmentId,
 } from '../services/projectService';
+import { classifyApiError, formatApiErrorMessage } from '../services/api';
 import { getCurrentUser, logoutUser } from '../services/authService';
 import { getAdvisors, getEligibleAdvisors, selectProjectAdvisor, getProjectMembers, getProjectAdvice } from '../services/advisorService';
 import { getUserNotifications, markNotificationRead, markAllNotificationsRead } from '../services/userService';
@@ -70,6 +74,174 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+
+export function formatAttachmentUploadToast(uploaded, fallbackFilename = 'document.pdf') {
+  const filename = uploaded?.original_filename || fallbackFilename || 'document.pdf';
+  const statusText = uploaded?.lifecycle?.label || 'Not yet indexed';
+  return `Document "${filename}" uploaded (${statusText}).`;
+}
+
+export function ProjectDocumentsSection({
+  uploadDocCategory,
+  onChangeUploadCategory,
+  isUploadingDoc,
+  fileInputRef,
+  onUploadFile,
+  attachmentLoadError,
+  projectAttachments,
+  downloadingDocId,
+  deletingDocId,
+  onOpenAttachment,
+  onDownloadAttachment,
+  onRemoveAttachment,
+}) {
+  return (
+    <div className="rounded-2xl border border-slate-800 bg-[#161619] p-6 sm:p-8 space-y-6 shadow-lg animate-fadeIn text-left pt-4">
+      <div className="flex items-center justify-between mb-6 flex-wrap gap-4">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-100">
+            Project Documents &amp; Evidence
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Authoritative PDF attachments, advisory references, and regulatory evidence files.
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <select
+            aria-label="Document visibility category"
+            value={uploadDocCategory}
+            onChange={(e) => onChangeUploadCategory?.(e.target.value)}
+            disabled={isUploadingDoc}
+            className="px-3 py-2.5 rounded-xl border border-slate-700 bg-[#121214] text-slate-200 text-xs font-semibold focus:outline-none focus:border-amber-500 cursor-pointer"
+          >
+            <option value="ADVISORY_REFERENCE">Project Shared (PROJECT_SHARED)</option>
+            <option value="USER_PRIVATE">Private to Uploader (USER_PRIVATE)</option>
+          </select>
+          <input
+            type="file"
+            accept=".pdf"
+            ref={fileInputRef}
+            onChange={onUploadFile}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef?.current?.click()}
+            disabled={isUploadingDoc}
+            className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold flex items-center gap-2 transition-all shadow-md active:scale-95 disabled:opacity-50 cursor-pointer"
+          >
+            <PlusCircle className="w-4 h-4" />
+            <span>{isUploadingDoc ? 'Uploading PDF...' : 'Upload PDF Document'}</span>
+          </button>
+        </div>
+      </div>
+
+      {attachmentLoadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-800/80 bg-rose-950/30 p-4 text-xs text-rose-200 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-rose-300">{attachmentLoadError.title}</p>
+            <p className="mt-0.5 text-rose-200/90">{attachmentLoadError.message}</p>
+          </div>
+        </div>
+      )}
+
+      <div className="divide-y divide-slate-800/80">
+        {projectAttachments.length > 0 ? (
+          projectAttachments.map((doc, idx) => {
+            const attId = doc.attachment_id || doc.id;
+            const visibility = doc.visibility || deriveAttachmentVisibility(doc);
+            const lifecycle = doc.lifecycle || getAttachmentLifecycleInfo(doc);
+            const isSynthetic = isSyntheticAttachmentId(attId);
+            const lifecycleBadgeClass =
+              lifecycle.tone === 'emerald'
+                ? 'border-emerald-800/80 bg-emerald-950/50 text-emerald-300'
+                : lifecycle.tone === 'amber'
+                ? 'border-amber-800/80 bg-amber-950/50 text-amber-300'
+                : lifecycle.tone === 'rose'
+                ? 'border-rose-800/80 bg-rose-950/50 text-rose-300'
+                : 'border-slate-700 bg-slate-800/70 text-slate-300';
+            const visibilityBadgeClass =
+              visibility === 'USER_PRIVATE'
+                ? 'border-purple-800/70 bg-purple-950/40 text-purple-300'
+                : 'border-sky-800/70 bg-sky-950/40 text-sky-300';
+
+            return (
+              <div key={attId || idx} className="py-4 sm:py-5 flex items-center justify-between gap-4 flex-wrap">
+                <div className="flex items-center gap-4 sm:gap-6 min-w-0">
+                  <span className="text-amber-400 font-mono font-extrabold text-[11px] sm:text-xs uppercase tracking-wider w-24 sm:w-32 shrink-0 truncate" title={doc.category || 'PDF DOC'}>
+                    {doc.category || 'PDF DOC'}
+                  </span>
+                  <div className="min-w-0">
+                    <span className="font-bold text-slate-100 text-sm sm:text-base block truncate">
+                      {doc.original_filename || doc.filename || doc.name || 'Document'}
+                    </span>
+                    <div className="flex items-center gap-2 flex-wrap mt-1">
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        {(doc.file_size || doc.size) ? `${((doc.file_size || doc.size) / 1024).toFixed(1)} KB · ` : ''}
+                        {doc.created_at ? new Date(doc.created_at).toLocaleDateString('en-GB') : 'Persisted file'}
+                      </span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold ${visibilityBadgeClass}`}>
+                        {visibility}
+                      </span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold ${lifecycleBadgeClass}`}>
+                        {lifecycle.label}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isSynthetic || downloadingDocId === attId}
+                    onClick={() => (onOpenAttachment ? onOpenAttachment(doc) : onDownloadAttachment?.(doc))}
+                    className="text-slate-300 hover:text-amber-300 disabled:opacity-40 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-colors px-2.5 py-1.5 rounded-lg border border-slate-700/70 hover:bg-slate-800/60"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isSynthetic || downloadingDocId === attId}
+                    onClick={() => onDownloadAttachment?.(doc)}
+                    className="text-slate-400 hover:text-amber-300 disabled:opacity-40 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-colors px-2 py-1.5 rounded-lg hover:bg-slate-800/50"
+                  >
+                    <span>{downloadingDocId === attId ? 'Downloading...' : 'Download'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isSynthetic || deletingDocId === attId}
+                    onClick={() => onRemoveAttachment?.(doc)}
+                    title="Remove document from backend"
+                    className="text-rose-400 hover:text-rose-300 hover:bg-rose-950/40 border border-rose-800/40 rounded-lg px-2.5 py-1.5 disabled:opacity-40 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-all active:scale-95"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingDocId === attId ? 'Removing...' : 'Remove'}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        ) : (
+          <div className="py-12 text-center text-slate-500 text-sm">
+            <Folder className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+            <p className="font-semibold text-slate-300">No documents uploaded for this project yet</p>
+            <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+              Upload compliance policies, regulatory reference sheets, or advisory matrices in PDF format above.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, currentUser }) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -127,7 +299,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       }));
       setNotificationsList(normalized);
     } catch (err) {
-      setNotificationsError(err?.message || 'Unable to load notifications.');
+      setNotificationsError(formatApiErrorMessage(err, 'Unable to load notifications.'));
     }
   };
 
@@ -208,6 +380,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
   const [projectRequirementsList, setProjectRequirementsList] = useState([]);
   const [projectAdviceList, setProjectAdviceList] = useState([]);
   const [projectReadinessData, setProjectReadinessData] = useState(null);
+  const [projectDetailsError, setProjectDetailsError] = useState(null);
 
   // Live Project Members State (DEF-32 / DEF-33)
   const [projectMembers, setProjectMembers] = useState([]);
@@ -221,92 +394,78 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
 
   // Projects list initialized to empty array (ready for live backend API data)
   const [allProjects, setAllProjects] = useState([]);
+  const [projectsError, setProjectsError] = useState(null);
+
+  const reloadProjects = async (checkMounted = () => true) => {
+    try {
+      const liveProjects = await getProjects();
+      if (checkMounted()) {
+        setAllProjects(Array.isArray(liveProjects) ? liveProjects : []);
+        setProjectsError(null);
+      }
+    } catch (err) {
+      console.warn('[DashboardView] API load warning:', err?.message);
+      if (checkMounted()) {
+        setProjectsError(formatApiErrorMessage(err, 'Unable to load projects from the backend.'));
+        setAllProjects([]);
+      }
+    }
+  };
 
   // Load user & live projects from backend API on mount
   useEffect(() => {
     let isMounted = true;
-    async function loadBackendData() {
-      try {
-        const liveProjects = await getProjects();
-        if (isMounted) {
-          setAllProjects(Array.isArray(liveProjects) ? liveProjects : []);
-        }
-      } catch (err) {
-        console.warn('[DashboardView] API load warning:', err.message);
-        if (isMounted) setAllProjects([]);
-      }
-    }
-    loadBackendData();
+    reloadProjects(() => isMounted);
     return () => {
       isMounted = false;
     };
   }, [currentUser]);
 
-  // DEF-29 & DEF-31: Fetch live workflow structure and project audit trail
-  useEffect(() => {
-    let isMounted = true;
-    const targetProj = selectedProject || allProjects[0];
-    const pid = targetProj?.project_id || targetProj?.id;
+  const loadProjectDetailsTelemetry = async (pid, checkMounted = () => true) => {
     if (!pid) {
-      if (isMounted) {
+      if (checkMounted()) {
         setProjectWorkflowData(null);
         setProjectAuditEventsList([]);
         setProjectMembers([]);
         setProjectRequirementsList([]);
         setProjectAdviceList([]);
         setProjectReadinessData(null);
+        setProjectDetailsError(null);
       }
       return;
     }
 
-    getProjectWorkflow(pid)
-      .then((wf) => {
-        if (isMounted) setProjectWorkflowData(wf);
-      })
-      .catch(() => {
-        if (isMounted) setProjectWorkflowData(null);
-      });
+    const results = await Promise.allSettled([
+      getProjectWorkflow(pid),
+      getProjectAuditEvents(pid),
+      getProjectMembers(pid),
+      getProjectRequirements(pid),
+      getProjectAdvice(pid),
+      getProjectReadiness(pid),
+    ]);
 
-    getProjectAuditEvents(pid)
-      .then((evts) => {
-        if (isMounted) setProjectAuditEventsList(Array.isArray(evts) ? evts : []);
-      })
-      .catch(() => {
-        if (isMounted) setProjectAuditEventsList([]);
-      });
+    if (!checkMounted()) return;
 
-    getProjectMembers(pid)
-      .then((m) => {
-        if (isMounted) setProjectMembers(Array.isArray(m) ? m : []);
-      })
-      .catch(() => {
-        if (isMounted) setProjectMembers([]);
-      });
+    const [wfRes, evtsRes, membersRes, reqsRes, advRes, rdRes] = results;
+    setProjectWorkflowData(wfRes.status === 'fulfilled' ? wfRes.value : null);
+    setProjectAuditEventsList(evtsRes.status === 'fulfilled' && Array.isArray(evtsRes.value) ? evtsRes.value : []);
+    setProjectMembers(membersRes.status === 'fulfilled' && Array.isArray(membersRes.value) ? membersRes.value : []);
+    setProjectRequirementsList(reqsRes.status === 'fulfilled' && Array.isArray(reqsRes.value) ? reqsRes.value : []);
+    setProjectAdviceList(advRes.status === 'fulfilled' && Array.isArray(advRes.value) ? advRes.value : []);
+    setProjectReadinessData(rdRes.status === 'fulfilled' ? (rdRes.value || null) : null);
 
-    getProjectRequirements(pid)
-      .then((reqs) => {
-        if (isMounted) setProjectRequirementsList(Array.isArray(reqs) ? reqs : []);
-      })
-      .catch(() => {
-        if (isMounted) setProjectRequirementsList([]);
-      });
+    const firstRejected = results.find((r) => r.status === 'rejected');
+    setProjectDetailsError(
+      firstRejected ? formatApiErrorMessage(firstRejected.reason, 'project details') : null
+    );
+  };
 
-    getProjectAdvice(pid)
-      .then((advList) => {
-        if (isMounted) setProjectAdviceList(Array.isArray(advList) ? advList : []);
-      })
-      .catch(() => {
-        if (isMounted) setProjectAdviceList([]);
-      });
-
-    getProjectReadiness(pid)
-      .then((rd) => {
-        if (isMounted) setProjectReadinessData(rd || null);
-      })
-      .catch(() => {
-        if (isMounted) setProjectReadinessData(null);
-      });
-
+  // DEF-29 & DEF-31: Fetch live workflow structure and project audit trail
+  useEffect(() => {
+    let isMounted = true;
+    const targetProj = selectedProject || allProjects[0];
+    const pid = targetProj?.project_id || targetProj?.id;
+    loadProjectDetailsTelemetry(pid, () => isMounted);
     return () => {
       isMounted = false;
     };
@@ -325,7 +484,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setProjectWorkflowStepDetails(details);
     } catch (err) {
       console.warn('Failed to load workflow step details:', err);
-      setToastMessage(`Failed to load step details: ${err.message || 'Error'}`);
+      setToastMessage(`Failed to load step details: ${formatApiErrorMessage(err, 'Error')}`);
       setTimeout(() => setToastMessage(null), 3500);
     } finally {
       setIsLoadingWorkflowStep(false);
@@ -372,7 +531,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       if (details) setSelectedProject(normalizeProject(details));
     } catch (err) {
       console.warn('[DashboardView] getProjectDetails warning:', err);
-      setToastMessage(`Unable to access project details: ${err.message || 'Access restricted'}`);
+      setToastMessage(`Unable to access project details: ${formatApiErrorMessage(err, 'Access restricted')}`);
       setTimeout(() => setToastMessage(null), 4000);
     }
   };
@@ -434,25 +593,8 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setIsEditProjectModalOpen(false);
     } catch (err) {
       console.warn('[DashboardView] Failed to save project edit:', err);
-      const updatedProject = normalizeProject({
-        ...target,
-        ...updatePayload,
-        lastUpdated: 'Just now',
-        updated_at: new Date().toISOString(),
-      });
-      setSelectedProject(updatedProject);
-      setAllProjects((prev) =>
-        prev.map((p) => {
-          if (String(p.id) === String(pid) || String(p.project_id) === String(pid)) {
-            return { ...p, ...updatedProject };
-          }
-          return p;
-        })
-      );
-      saveUserProject(updatedProject);
-      setToastMessage(`Project updated: ${updatedProject.name}`);
-      setTimeout(() => setToastMessage(null), 3500);
-      setIsEditProjectModalOpen(false);
+      setToastMessage(`Failed to update project: ${formatApiErrorMessage(err, 'Server error')}`);
+      setTimeout(() => setToastMessage(null), 4000);
     } finally {
       setIsSavingProjectEdit(false);
     }
@@ -484,7 +626,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       }
     } catch (err) {
       console.warn('[DashboardView] handleDeleteProject error:', err);
-      setToastMessage(`Failed to remove project: ${err.message || 'Server error'}`);
+      setToastMessage(`Failed to remove project: ${formatApiErrorMessage(err, 'Server error')}`);
     } finally {
       setTimeout(() => setToastMessage(null), 3500);
     }
@@ -492,6 +634,8 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
 
   // Real Project Attachments (PDF uploads via backend /projects/{projectId}/attachments)
   const [projectAttachments, setProjectAttachments] = useState([]);
+  const [attachmentLoadError, setAttachmentLoadError] = useState(null);
+  const [uploadDocCategory, setUploadDocCategory] = useState('ADVISORY_REFERENCE');
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
   const [downloadingDocId, setDownloadingDocId] = useState(null);
   const [deletingDocId, setDeletingDocId] = useState(null);
@@ -503,14 +647,21 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       const targetProj = selectedProject || allProjects[0];
       const pid = targetProj?.project_id || targetProj?.id;
       if (!pid) {
-        if (isMounted) setProjectAttachments([]);
+        if (isMounted) {
+          setAttachmentLoadError(null);
+          setProjectAttachments([]);
+        }
         return;
       }
+      if (isMounted) setAttachmentLoadError(null);
       try {
         const list = await getProjectAttachments(pid);
         if (isMounted) setProjectAttachments(Array.isArray(list) ? list : []);
-      } catch (e) {
-        if (isMounted) setProjectAttachments([]);
+      } catch (err) {
+        if (isMounted) {
+          setAttachmentLoadError(classifyApiError(err, 'attachment list'));
+          setProjectAttachments([]);
+        }
       }
     }
     loadAttachments();
@@ -531,12 +682,14 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     }
     setIsUploadingDoc(true);
     try {
-      await uploadProjectAttachment(pid, file, 'ADVISORY_REFERENCE');
-      setToastMessage(`Document "${file.name}" uploaded and saved to backend!`);
+      const uploaded = await uploadProjectAttachment(pid, file, uploadDocCategory || 'ADVISORY_REFERENCE');
+      setAttachmentLoadError(null);
+      setToastMessage(formatAttachmentUploadToast(uploaded, file.name));
       const updated = await getProjectAttachments(pid);
       setProjectAttachments(Array.isArray(updated) ? updated : []);
     } catch (err) {
-      setToastMessage(`Upload failed: ${err.message}`);
+      const info = classifyApiError(err, 'document upload');
+      setToastMessage(`Upload failed: ${info.message}`);
     } finally {
       setIsUploadingDoc(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -556,6 +709,11 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setTimeout(() => setToastMessage(null), 3000);
       return;
     }
+    if (isSyntheticAttachmentId(attId)) {
+      setToastMessage('Cannot delete a synthetic or unpersisted attachment record.');
+      setTimeout(() => setToastMessage(null), 3000);
+      return;
+    }
 
     setDeletingDocId(attId);
     try {
@@ -570,7 +728,8 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       }
     } catch (err) {
       console.warn('[DashboardView] remove attachment error:', err);
-      setToastMessage(`Failed to remove document: ${err.message || 'Server error'}`);
+      const info = classifyApiError(err, 'document removal');
+      setToastMessage(`Failed to remove document: ${info.message}`);
     } finally {
       setDeletingDocId(null);
       setTimeout(() => setToastMessage(null), 4000);
@@ -587,14 +746,21 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setTimeout(() => setToastMessage(null), 3000);
       return;
     }
+    if (isSyntheticAttachmentId(attId)) {
+      setToastMessage('Cannot open an unpersisted or synthetic attachment record.');
+      setTimeout(() => setToastMessage(null), 3000);
+      return;
+    }
     setDownloadingDocId(attId);
     try {
-      await openProjectAttachment(pid, attId);
+      const filename = doc.original_filename || doc.filename || doc.name || 'document.pdf';
+      await openProjectAttachment(pid, attId, filename);
     } catch (err) {
-      setToastMessage(`Open PDF failed: ${err.message}`);
-      setTimeout(() => setToastMessage(null), 3500);
+      const info = classifyApiError(err, 'document open');
+      setToastMessage(`Open PDF failed: ${info.message}`);
     } finally {
       setDownloadingDocId(null);
+      setTimeout(() => setToastMessage(null), 3500);
     }
   };
 
@@ -607,13 +773,19 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setTimeout(() => setToastMessage(null), 3000);
       return;
     }
+    if (isSyntheticAttachmentId(attId)) {
+      setToastMessage('Cannot download an unpersisted or synthetic attachment record.');
+      setTimeout(() => setToastMessage(null), 3000);
+      return;
+    }
     setDownloadingDocId(attId);
     try {
       const filename = doc.original_filename || doc.filename || doc.name || 'document.pdf';
       await downloadProjectAttachment(pid, attId, filename);
       setToastMessage(`Downloaded "${filename}" successfully.`);
     } catch (err) {
-      setToastMessage(`Download failed: ${err.message}`);
+      const info = classifyApiError(err, 'document download');
+      setToastMessage(`Download failed: ${info.message}`);
     } finally {
       setDownloadingDocId(null);
       setTimeout(() => setToastMessage(null), 3500);
@@ -691,7 +863,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       setActiveTab('My Projects');
     } catch (err) {
       // Catch error, display backend error message in toast, do NOT navigate away
-      setToastMessage(`Project creation failed: ${err.message || 'API error'}`);
+      setToastMessage(`Project creation failed: ${formatApiErrorMessage(err, 'API error')}`);
     } finally {
       setIsSubmittingCreateProject(false);
       setTimeout(() => setToastMessage(null), 4000);
@@ -987,8 +1159,8 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                 <div className="py-1 text-left">
                   <button
                     type="button"
-                    onClick={() => {
-                      logoutUser();
+                    onClick={async () => {
+                      await logoutUser();
                       if (onSignOut) onSignOut();
                     }}
                     className="w-full flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
@@ -1123,6 +1295,26 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                   <span>Create New Project</span>
                 </button>
               </div>
+
+              {projectsError && (
+                <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-rose-300">Unable to load projects</p>
+                      <p className="text-slate-300 text-xs mt-0.5">{projectsError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => reloadProjects()}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* 4 METRIC STAT CARDS GRID */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1577,6 +1769,26 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                   <span>Create New Project</span>
                 </button>
               </div>
+
+              {projectsError && (
+                <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-rose-300">Unable to load projects</p>
+                      <p className="text-slate-300 text-xs mt-0.5">{projectsError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => reloadProjects()}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3.5">
                 <div className="relative flex-1 max-w-md">
@@ -2219,7 +2431,19 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
           )}
 
           {/* TAB 4: PROJECT DETAILS / OVERVIEW VIEW (Exact match with uploaded screenshot in Grey & Brown Theme!) */}
-          {activeTab === 'Project Details' && (
+          {activeTab === 'Project Details' && !currentProject && (
+            <div className="rounded-2xl border border-slate-800 bg-[#161619] p-8 text-center text-slate-400">
+              <p className="font-semibold text-slate-200">No project selected.</p>
+              <button
+                type="button"
+                onClick={() => setActiveTab('My Projects')}
+                className="mt-3 px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Back to My Projects
+              </button>
+            </div>
+          )}
+          {activeTab === 'Project Details' && currentProject && (
             <div className="space-y-6 animate-fadeIn text-left">
               {/* Breadcrumb Navigation */}
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -2233,6 +2457,26 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                 <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                 <span className="text-slate-800 dark:text-slate-200 font-bold">{currentProject.name}</span>
               </div>
+
+              {projectDetailsError && (
+                <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 text-xs sm:text-sm flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-rose-300">Project Telemetry Unavailable</p>
+                      <p className="text-slate-300 text-xs mt-0.5">{projectDetailsError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => loadProjectDetailsTelemetry(currentProject?.project_id || currentProject?.id)}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* Project Header Overview Card */}
               <div
@@ -2754,101 +2998,22 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                 </div>
               )}
 
-              {/* Sub-Tab 3: DOCUMENTS TAB CONTENT (Matching media_1791213224180.png) */}
+              {/* Sub-Tab 3: DOCUMENTS TAB CONTENT */}
               {projectSubTab === 'Documents' && (
-                <div className="rounded-2xl border border-slate-800 bg-[#161619] p-6 sm:p-8 space-y-6 shadow-lg animate-fadeIn text-left pt-4">
-                  <div className="flex items-center justify-between mb-6 flex-wrap gap-4">
-                    <div>
-                      <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-100">
-                        Project Documents &amp; Evidence
-                      </h2>
-                      <p className="text-xs text-slate-400 mt-1">
-                        Authoritative PDF attachments, advisory references, and regulatory evidence files.
-                      </p>
-                    </div>
-                    <div>
-                      <input
-                        type="file"
-                        accept=".pdf"
-                        ref={fileInputRef}
-                        onChange={handleDocUpload}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        disabled={isUploadingDoc}
-                        className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold flex items-center gap-2 transition-all shadow-md active:scale-95 disabled:opacity-50 cursor-pointer"
-                      >
-                        <PlusCircle className="w-4 h-4" />
-                        <span>{isUploadingDoc ? 'Uploading PDF...' : 'Upload PDF Document'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="divide-y divide-slate-800/80">
-                    {projectAttachments.length > 0 ? (
-                      projectAttachments.map((doc, idx) => (
-                        <div key={doc.attachment_id || doc.id || idx} className="py-4 sm:py-5 flex items-center justify-between gap-4">
-                          <div className="flex items-center gap-4 sm:gap-6 min-w-0">
-                            <span className="text-amber-400 font-mono font-extrabold text-[11px] sm:text-xs uppercase tracking-wider w-24 sm:w-28 shrink-0">
-                              {doc.category || 'PDF DOC'}
-                            </span>
-                            <div className="min-w-0 truncate">
-                              <span className="font-bold text-slate-100 text-sm sm:text-base block truncate">
-                                {doc.original_filename || doc.filename || doc.name || 'Document'}
-                              </span>
-                              <span className="text-[11px] text-slate-500 font-mono">
-                                {(doc.file_size || doc.size) ? `${((doc.file_size || doc.size) / 1024).toFixed(1)} KB · ` : ''}{doc.created_at ? new Date(doc.created_at).toLocaleDateString('en-GB') : 'Verified attachment'}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-2.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={downloadingDocId === (doc.attachment_id || doc.id)}
-                              onClick={() => handleOpenAttachment(doc)}
-                              className="text-slate-300 hover:text-amber-300 disabled:opacity-50 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-colors px-2.5 py-1.5 rounded-lg border border-slate-700/70 hover:bg-slate-800/60"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Open PDF</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={downloadingDocId === (doc.attachment_id || doc.id)}
-                              onClick={() => handleDownloadAttachment(doc)}
-                              className="text-slate-400 hover:text-amber-300 disabled:opacity-50 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-colors px-2 py-1.5 rounded-lg hover:bg-slate-800/50"
-                            >
-                              <span>{downloadingDocId === (doc.attachment_id || doc.id) ? 'Downloading...' : 'Download'}</span>
-                              <ArrowRight className="w-4 h-4" />
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={deletingDocId === (doc.attachment_id || doc.id)}
-                              onClick={() => handleRemoveAttachment(doc)}
-                              title="Remove document from backend"
-                              className="text-rose-400 hover:text-rose-300 hover:bg-rose-950/40 border border-rose-800/40 rounded-lg px-2.5 py-1.5 disabled:opacity-50 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition-all active:scale-95"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>{deletingDocId === (doc.attachment_id || doc.id) ? 'Removing...' : 'Remove'}</span>
-                            </button>
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="py-12 text-center text-slate-500 text-sm">
-                        <Folder className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-                        <p className="font-semibold text-slate-300">No documents uploaded for this project yet</p>
-                        <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                          Upload compliance policies, regulatory reference sheets, or advisory matrices in PDF format above.
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <ProjectDocumentsSection
+                  uploadDocCategory={uploadDocCategory}
+                  onChangeUploadCategory={setUploadDocCategory}
+                  isUploadingDoc={isUploadingDoc}
+                  fileInputRef={fileInputRef}
+                  onUploadFile={handleDocUpload}
+                  attachmentLoadError={attachmentLoadError}
+                  projectAttachments={projectAttachments}
+                  downloadingDocId={downloadingDocId}
+                  deletingDocId={deletingDocId}
+                  onOpenAttachment={handleOpenAttachment}
+                  onDownloadAttachment={handleDownloadAttachment}
+                  onRemoveAttachment={handleRemoveAttachment}
+                />
               )}
 
               {/* Sub-Tab 4: AUDIT TRAIL TAB CONTENT (DEF-31) */}
