@@ -151,7 +151,12 @@ export default function LoginForm({ isDarkMode = true }) {
       setUserRole('ADMIN');
       setStep('verifying');
     } catch (err) {
-      setAdminError(formatApiErrorMessage(err, 'administrator sign in') || 'Invalid administrator credentials. Please check your account details.');
+      const baseMsg = formatApiErrorMessage(err, 'administrator sign in') || 'Invalid administrator credentials. Please check your account details.';
+      if (err?.status === 401 || /invalid email or password/i.test(baseMsg)) {
+        setAdminError(`${baseMsg} Live backend authentication rejected these credentials against your configured database (no offline admin fallback applies).`);
+      } else {
+        setAdminError(baseMsg);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -719,7 +724,7 @@ export default function LoginForm({ isDarkMode = true }) {
                   Administrator sign in
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-400 mt-2 font-normal leading-relaxed">
-                  Enter company-provisioned credentials for the global Admin workspace.
+                  Authenticates live against the backend API (<span className="font-mono text-slate-300">/api/v1/auth/login</span>) using your provisioned database Administrator account; no offline prototype fallback applies.
                 </p>
               </div>
 
@@ -776,7 +781,7 @@ export default function LoginForm({ isDarkMode = true }) {
                 {/* Admin ID (optional display identifier) */}
                 <div className="space-y-1.5 text-left">
                   <label htmlFor="admin-id" className="block text-xs sm:text-sm font-semibold text-slate-200">
-                    Admin ID <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
+                    Admin ID <span className="text-[11px] font-normal text-slate-400">(Optional · UI note only, not validated by backend)</span>
                   </label>
                   <input
                     id="admin-id"
@@ -791,7 +796,7 @@ export default function LoginForm({ isDarkMode = true }) {
                 {/* Admin Access Key (optional) */}
                 <div className="space-y-1.5 text-left">
                   <label htmlFor="admin-key" className="block text-xs sm:text-sm font-semibold text-slate-200">
-                    Admin Access Key <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
+                    Admin Access Key <span className="text-[11px] font-normal text-slate-400">(Optional · UI note only, not validated by backend)</span>
                   </label>
                   <input
                     id="admin-key"

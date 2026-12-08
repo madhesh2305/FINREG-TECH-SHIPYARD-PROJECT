@@ -228,12 +228,15 @@ export default function AdvisorDashboardView({
           if (keysToCheck.some((k) => seenKeys.has(k))) continue;
           keysToCheck.forEach((k) => seenKeys.add(k));
 
-          const hasPendingInvite = keysToCheck.some((k) => pendingKeys.has(k));
-          const hasAcceptedAccess =
-            !hasPendingInvite &&
-            (keysToCheck.some((k) => acceptedKeys.has(k)) ||
-              (p.invitation_status || '').toUpperCase() === 'ACCEPTED' ||
-              (p.membership_status || '').toUpperCase() === 'ACTIVE');
+          const hasMembershipActive = (p.membership_status || '').toUpperCase() === 'ACTIVE';
+          const hasAcceptedInvite =
+            keysToCheck.some((k) => acceptedKeys.has(k)) ||
+            (p.invitation_status || '').toUpperCase() === 'ACCEPTED';
+          const hasPendingInvite =
+            !hasMembershipActive &&
+            !hasAcceptedInvite &&
+            keysToCheck.some((k) => pendingKeys.has(k));
+          const hasAcceptedAccess = hasMembershipActive || (!hasPendingInvite && hasAcceptedInvite);
 
           const displayStatus = hasAcceptedAccess
             ? (p.status || 'Active')
@@ -1281,13 +1284,17 @@ export default function AdvisorDashboardView({
                     </div>
 
                     <div className="space-y-3.5 text-xs sm:text-sm">
-                      {assignedProjectsFullList.length === 0 ? (
-                        <div className="py-8 text-center text-xs text-slate-500 font-medium">
-                          No pending advisor reviews or actions at this time.
-                        </div>
-                      ) : (
-                        assignedProjectsFullList.slice(0, 2).map((proj, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/60 border border-slate-800">
+                      {(() => {
+                        const acceptedActionProjects = assignedProjectsFullList.filter((p) => p.hasAcceptedAccess);
+                        if (acceptedActionProjects.length === 0) {
+                          return (
+                            <div className="py-8 text-center text-xs text-slate-500 font-medium">
+                              No pending advisor reviews or actions at this time.
+                            </div>
+                          );
+                        }
+                        return acceptedActionProjects.slice(0, 2).map((proj, idx) => (
+                          <div key={proj.project_code || proj.id || idx} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/60 border border-slate-800">
                             <div>
                               <div className="flex items-center gap-2">
                                 <span className="text-[10px] font-mono font-bold text-amber-400 uppercase">
@@ -1310,8 +1317,8 @@ export default function AdvisorDashboardView({
                               Review
                             </button>
                           </div>
-                        ))
-                      )}
+                        ));
+                      })()}
                     </div>
                   </div>
                 </div>
