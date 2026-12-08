@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
 from urllib.parse import quote
 
-from sqlalchemy import or_
+from sqlalchemy import inspect, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -248,12 +248,17 @@ def compute_project_authz_state(
             elif ev.event_type == "RAG_DOC_ACTIVATED":
                 doc_state[eid] = "ACTIVE"
 
-    attachments = (
-        db.query(ProjectAttachment)
-        .filter(ProjectAttachment.project_id == project_id)
-        .order_by(ProjectAttachment.attachment_id.asc())
-        .all()
-    )
+    bind = db.get_bind()
+    schema_name = "project_management" if bind.dialect.name == "postgresql" else None
+    if inspect(bind).has_table("project_attachments", schema=schema_name):
+        attachments = (
+            db.query(ProjectAttachment)
+            .filter(ProjectAttachment.project_id == project_id)
+            .order_by(ProjectAttachment.attachment_id.asc())
+            .all()
+        )
+    else:
+        attachments = []
     active_member_ids = {
         int(m.user_id)
         for m in db.query(ProjectMember)
@@ -617,6 +622,8 @@ def reconcile_pending_rag_revocations(db: Session, rag_client: Any) -> Dict[str,
                     continue
 
                 live_project = db.query(Project).filter(Project.project_id == pid).first()
+                bind = db.get_bind()
+                att_schema = "project_management" if bind.dialect.name == "postgresql" else None
                 live_attachment = (
                     db.query(ProjectAttachment)
                     .filter(
@@ -624,7 +631,7 @@ def reconcile_pending_rag_revocations(db: Session, rag_client: Any) -> Dict[str,
                         ProjectAttachment.project_id == pid,
                     )
                     .first()
-                    if eid > 0
+                    if (eid > 0 and inspect(bind).has_table("project_attachments", schema=att_schema))
                     else None
                 )
 
