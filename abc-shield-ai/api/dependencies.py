@@ -206,9 +206,11 @@ def get_grounded_generator() -> GroundedGenerator:
             conflict_detector=conflict_detector,
         )
         logger.info(
-            "Shared GroundedGenerator initialized successfully with public collection '%s' and tenant collection '%s'.",
+            "Shared GroundedGenerator initialized successfully with public collection '%s', tenant collection '%s', llm_provider='%s', llm_model='%s'.",
             vector_store.collection_name,
             tenant_store.collection_name,
+            type(_grounded_generator_instance.llm_provider).__name__,
+            getattr(_grounded_generator_instance.llm_provider, "model_name", None) or "mock",
         )
     return _grounded_generator_instance
 

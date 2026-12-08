@@ -42,11 +42,14 @@ def isolate_runtime_stores(tmp_path_factory):
     orig_tenant_dir = getattr(settings, "tenant_chroma_persist_dir", None)
     orig_hrq_db = getattr(settings, "human_review_db_path", None)
     orig_fence_db = getattr(settings, "purge_fence_db_path", None)
+    orig_llm_provider = getattr(settings, "llm_provider", None)
 
     temp_root = tmp_path_factory.mktemp("abc_shield_runtime")
     settings.tenant_chroma_persist_dir = temp_root / "tenant_chroma_db"
     settings.human_review_db_path = temp_root / "human_review_queue.sqlite3"
     settings.purge_fence_db_path = temp_root / "purge_fence.sqlite3"
+    # Keep automated pytest offline and deterministic unless a test explicitly swaps providers
+    settings.llm_provider = "mock"
     reset_grounded_generator()
 
     yield
@@ -57,6 +60,8 @@ def isolate_runtime_stores(tmp_path_factory):
         settings.human_review_db_path = orig_hrq_db
     if orig_fence_db is not None:
         settings.purge_fence_db_path = orig_fence_db
+    if orig_llm_provider is not None:
+        settings.llm_provider = orig_llm_provider
     reset_grounded_generator()
 
 

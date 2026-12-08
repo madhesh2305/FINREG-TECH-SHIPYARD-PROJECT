@@ -8,10 +8,23 @@ from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, Callable, List
 import logging
 import re
+import time
 
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
+
+
+class LLMProviderError(RuntimeError):
+    """Base error raised by LLM providers without leaking secrets."""
+
+
+class LLMConfigurationError(LLMProviderError):
+    """Raised when required LLM credentials or provider settings are missing/invalid."""
+
+
+class LLMUnavailableError(LLMProviderError):
+    """Raised when an upstream LLM provider times out, rate-limits, or is unreachable."""
 
 
 class BaseLLMProvider(ABC):
@@ -374,46 +387,153 @@ class OpenAILLMProvider(BaseLLMProvider):
         model_name: Optional[str] = None,
         base_url: Optional[str] = None,
         temperature: Optional[float] = None,
+        timeout_seconds: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        retry_backoff_seconds: Optional[float] = None,
     ):
-        self.api_key = api_key or settings.llm_api_key
-        self.model_name = model_name or settings.llm_model_name
-        self.base_url = base_url or settings.llm_base_url
-        self.temperature = temperature if temperature is not None else settings.llm_temperature
+        raw_key = api_key if api_key is not None else settings.resolved_llm_api_key
+        self.api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+        self.model_name = (model_name or settings.llm_model_name or "gpt-4o-mini").strip()
+        raw_url = base_url if base_url is not None else settings.llm_base_url
+        self.base_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
+        self.temperature = float(temperature if temperature is not None else settings.llm_temperature)
+        self.timeout_seconds = max(
+            1.0,
+            float(timeout_seconds if timeout_seconds is not None else getattr(settings, "llm_timeout_seconds", 30.0)),
+        )
+        self.max_retries = max(
+            0,
+            min(5, int(max_retries if max_retries is not None else getattr(settings, "llm_max_retries", 2))),
+        )
+        self.retry_backoff_seconds = max(
+            0.0,
+            float(
+                retry_backoff_seconds
+                if retry_backoff_seconds is not None
+                else getattr(settings, "llm_retry_backoff_seconds", 0.5)
+            ),
+        )
         self._client = None
 
     def _get_client(self):
         if self._client is None:
+            if not self.api_key and not self.base_url:
+                raise LLMConfigurationError(
+                    "OpenAI API key is not configured. Set OPENAI_API_KEY (or LLM_API_KEY) and LLM_PROVIDER=openai."
+                )
             try:
                 import openai
-                kwargs = {}
-                if self.api_key:
-                    kwargs["api_key"] = self.api_key
-                else:
-                    kwargs["api_key"] = "dummy-key-for-local-endpoint"
-                if self.base_url:
-                    kwargs["base_url"] = self.base_url
-                self._client = openai.OpenAI(**kwargs)
             except ImportError as e:
-                raise ImportError("openai package is not installed.") from e
+                raise LLMConfigurationError("openai package is not installed.") from e
+
+            kwargs: Dict[str, Any] = {
+                "api_key": self.api_key or "local-endpoint-no-key",
+                "timeout": self.timeout_seconds,
+                "max_retries": 0,
+            }
+            if self.base_url:
+                kwargs["base_url"] = self.base_url
+            self._client = openai.OpenAI(**kwargs)
         return self._client
 
     def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+        import openai
+
         client = self._get_client()
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        try:
-            response = client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-                temperature=self.temperature,
+        retryable_types = tuple(
+            exc_cls
+            for exc_cls in (
+                getattr(openai, "APITimeoutError", None),
+                getattr(openai, "RateLimitError", None),
+                getattr(openai, "APIConnectionError", None),
+                getattr(openai, "InternalServerError", None),
+                TimeoutError,
             )
-            return response.choices[0].message.content or ""
-        except Exception as e:
-            logger.error("OpenAI LLM generation error: %s", str(e))
-            raise RuntimeError(f"OpenAI LLM provider failed: {str(e)}") from e
+            if isinstance(exc_cls, type)
+        )
+        auth_error_types = tuple(
+            exc_cls
+            for exc_cls in (
+                getattr(openai, "AuthenticationError", None),
+                getattr(openai, "PermissionDeniedError", None),
+            )
+            if isinstance(exc_cls, type)
+        )
+        bad_request_type = getattr(openai, "BadRequestError", None)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.chat.completions.create(
+                    model=self.model_name,
+                    messages=messages,
+                    temperature=self.temperature,
+                    timeout=self.timeout_seconds,
+                )
+                choices = getattr(response, "choices", None) or []
+                if not choices:
+                    raise LLMUnavailableError("OpenAI response contained no completion choices.")
+                message = getattr(choices[0], "message", None)
+                content = getattr(message, "content", None)
+                return (content or "").strip() if isinstance(content, str) else ""
+            except LLMProviderError:
+                raise
+            except auth_error_types as exc:
+                logger.error(
+                    "OpenAI authentication/permission failure (model=%s, error_type=%s).",
+                    self.model_name,
+                    type(exc).__name__,
+                )
+                raise LLMConfigurationError(
+                    "OpenAI authentication failed. Verify OPENAI_API_KEY configuration."
+                ) from exc
+            except retryable_types as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    delay = self.retry_backoff_seconds * (2 ** attempt)
+                    logger.warning(
+                        "Transient OpenAI error (%s, model=%s, attempt=%d/%d); retrying in %.2fs.",
+                        type(exc).__name__,
+                        self.model_name,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.error(
+                    "OpenAI request exhausted retries (%s, model=%s, attempts=%d).",
+                    type(exc).__name__,
+                    self.model_name,
+                    attempt + 1,
+                )
+                raise LLMUnavailableError(
+                    f"OpenAI service unavailable after {attempt + 1} attempt(s) ({type(exc).__name__})."
+                ) from exc
+            except Exception as exc:
+                if bad_request_type is not None and isinstance(exc, bad_request_type):
+                    logger.error(
+                        "OpenAI rejected completion request (model=%s, error_type=%s).",
+                        self.model_name,
+                        type(exc).__name__,
+                    )
+                    raise LLMProviderError(f"OpenAI request rejected ({type(exc).__name__}).") from exc
+                logger.error(
+                    "Unexpected OpenAI provider failure (model=%s, error_type=%s).",
+                    self.model_name,
+                    type(exc).__name__,
+                )
+                raise LLMUnavailableError(
+                    f"OpenAI provider failed ({type(exc).__name__})."
+                ) from exc
+
+        raise LLMUnavailableError(f"OpenAI provider unavailable ({type(last_exc).__name__ if last_exc else 'Unknown'}).")
 
 
 class OllamaLLMProvider(BaseLLMProvider):
@@ -453,7 +573,7 @@ class OllamaLLMProvider(BaseLLMProvider):
                 return data.get("message", {}).get("content", "")
         except Exception as e:
             logger.error("Ollama LLM generation error: %s", str(e))
-            raise RuntimeError(f"Ollama provider failed: {str(e)}") from e
+            raise LLMUnavailableError(f"Ollama provider failed: {type(e).__name__}") from e
 
 
 def get_llm_provider(
@@ -461,14 +581,28 @@ def get_llm_provider(
     **kwargs: Any
 ) -> BaseLLMProvider:
     """Factory creating an LLM provider based on configuration or explicit type."""
-    p_type = (provider_type or settings.llm_provider or "mock").lower()
+    env_name = (getattr(settings, "environment", "development") or "development").strip().lower()
+    is_prod_like = env_name in ("production", "staging")
+
+    raw_type = provider_type if provider_type is not None else getattr(settings, "llm_provider", None)
+    p_type = (raw_type or "").strip().lower()
+    if not p_type:
+        p_type = "openai" if (settings.resolved_llm_api_key or is_prod_like) else "mock"
 
     if p_type == "mock":
+        if is_prod_like and provider_type is None:
+            raise LLMConfigurationError(
+                f"MockLLMProvider is disabled in '{env_name}' environment. Configure LLM_PROVIDER=openai and OPENAI_API_KEY."
+            )
         return MockLLMProvider(**kwargs)
     elif p_type in ("openai", "azure"):
         return OpenAILLMProvider(**kwargs)
     elif p_type == "ollama":
         return OllamaLLMProvider(**kwargs)
     else:
+        if is_prod_like:
+            raise LLMConfigurationError(
+                f"Unsupported LLM provider '{p_type}' in '{env_name}' environment."
+            )
         logger.warning("Unrecognized provider '%s', falling back to MockLLMProvider", p_type)
         return MockLLMProvider(**kwargs)

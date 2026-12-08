@@ -7,6 +7,7 @@ import logging
 from api.models.query import QueryRequest
 from api.dependencies import get_grounded_generator, get_human_review_store
 from rag.generation.grounded_generator import GroundedGenerator
+from rag.generation.llm_interface import LLMConfigurationError, LLMUnavailableError
 from rag.output.structured_response import StructuredAIResponse
 from rag.pipeline.human_review_store import HumanReviewPersistenceError, HumanReviewStore
 
@@ -156,6 +157,18 @@ def execute_query(
             result.workflow_status,
         )
         return response
+    except (LLMConfigurationError, LLMUnavailableError) as llm_exc:
+        logger.error(
+            "LLM provider unavailable for regulatory query [%s] (project_id=%s, error_type=%s): %s",
+            request_id,
+            project_id,
+            type(llm_exc).__name__,
+            llm_exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The regulatory LLM generation service is currently unavailable. Please verify configuration or retry shortly.",
+        )
     except Exception as e:
         logger.exception(
             "Unexpected error executing regulatory query [%s] (project_id=%s, jurisdiction=%s, filter_approved_only=%s): %s",

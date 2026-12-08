@@ -6,7 +6,7 @@ Resolves database and data paths deterministically relative to the package root.
 
 from pathlib import Path
 from typing import Optional
-from pydantic import field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Deterministic package root independent of working directory
@@ -65,11 +65,17 @@ class AppSettings(BaseSettings):
     embedding_model_name: str = "all-MiniLM-L6-v2"
 
     # LLM Settings
-    llm_provider: str = "mock"  # "mock", "openai", "ollama"
-    llm_api_key: Optional[str] = None
+    # Default becomes "openai" automatically when OPENAI_API_KEY / LLM_API_KEY is supplied,
+    # or in staging/production (fail-closed if key is absent); offline development defaults to "mock".
+    llm_provider: Optional[str] = None  # "openai", "azure", "ollama", "mock"
+    openai_api_key: Optional[str] = Field(None, repr=False)
+    llm_api_key: Optional[str] = Field(None, repr=False)
     llm_model_name: str = "gpt-4o-mini"
     llm_base_url: Optional[str] = None
     llm_temperature: float = 0.0
+    llm_timeout_seconds: float = 30.0
+    llm_max_retries: int = 2
+    llm_retry_backoff_seconds: float = 0.5
 
     # Retrieval
     retrieval_top_k: int = 5
@@ -107,6 +113,29 @@ class AppSettings(BaseSettings):
         if not v.is_absolute():
             return (ROOT_DIR / v).resolve()
         return v.resolve()
+
+    @property
+    def resolved_llm_api_key(self) -> Optional[str]:
+        """Return configured OpenAI/LLM API key without exposing it in repr."""
+        for candidate in (self.openai_api_key, self.llm_api_key):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
+    @model_validator(mode="after")
+    def _resolve_default_llm_provider(self) -> "AppSettings":
+        """Select OpenAI when a key is supplied or in non-dev environments; mock only for offline dev."""
+        explicit = self.llm_provider.strip().lower() if isinstance(self.llm_provider, str) and self.llm_provider.strip() else None
+        if explicit is not None:
+            self.llm_provider = explicit
+            return self
+
+        env = (self.environment or "development").strip().lower()
+        if self.resolved_llm_api_key or env in ("production", "staging"):
+            self.llm_provider = "openai"
+        else:
+            self.llm_provider = "mock"
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",

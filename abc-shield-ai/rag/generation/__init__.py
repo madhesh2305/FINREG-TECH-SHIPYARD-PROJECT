@@ -10,6 +10,9 @@ from rag.generation.prompts import (
 )
 from rag.generation.llm_interface import (
     BaseLLMProvider,
+    LLMConfigurationError,
+    LLMProviderError,
+    LLMUnavailableError,
     MockLLMProvider,
     OpenAILLMProvider,
     OllamaLLMProvider,
@@ -37,6 +40,9 @@ __all__ = [
     "build_evidence_context",
     "build_user_prompt",
     "BaseLLMProvider",
+    "LLMProviderError",
+    "LLMConfigurationError",
+    "LLMUnavailableError",
     "MockLLMProvider",
     "OpenAILLMProvider",
     "OllamaLLMProvider",
