@@ -569,7 +569,7 @@ export default function AdvisorDashboardView({
       source_links: selectedRequirement?.source_id ? [
         {
           source_id: selectedRequirement.source_id,
-          reference_note: referenceAttachment.trim() || selectedRequirement.source || 'Regulatory Citation',
+          reference_note: referenceAttachment.trim() || (typeof selectedRequirement.source === 'string' ? selectedRequirement.source : (selectedRequirement.source?.source_title || selectedRequirement.source_title || 'Regulatory Citation')),
         }
       ] : [],
     };
@@ -1847,7 +1847,7 @@ export default function AdvisorDashboardView({
                               )}
                             </td>
                             <td className="py-4 px-4 text-slate-300 font-medium text-xs sm:text-sm">
-                              <div>{req.source}</div>
+                              <div>{typeof req.source === 'string' ? req.source : (req.source?.source_title || req.source_title || req.source?.title || 'Assigned Regulatory Source')}</div>
                               {req.jurisdiction && (
                                 <div className="text-[11px] text-amber-400/90 mt-0.5">{req.jurisdiction}</div>
                               )}

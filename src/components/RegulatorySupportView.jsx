@@ -198,7 +198,9 @@ export default function RegulatorySupportView({ isDarkMode, initialRequirementId
             requirement: item.title || item.requirement || 'Regulatory requirement',
             authority: rawAuth,
             jurisdiction: item.jurisdiction || 'Cross-Jurisdictional',
-            source: item.source || item.provenance || 'Curated Regulatory Source',
+            source: typeof item.source === 'string'
+              ? (item.source || item.provenance || 'Curated Regulatory Source')
+              : (item.source?.source_title || item.source_title || item.source?.title || item.source?.issuing_authority || item.provenance || 'Curated Regulatory Source'),
             reference: item.sectionReference || item.code || item.reference || '—',
             dateVersion: item.dateVersion || item.lastReviewed || 'Active Release',
             layer: rawLayer || 'Regulatory Rules / Principles',

@@ -146,10 +146,10 @@ export default function AdminDashboardView({
     };
   };
 
-  const mapAdminProjectItem = (p) => {
+  const mapAdminProjectItem = (p, idx = 0) => {
     const isDis = (p.status || p.rawStatus || '').toUpperCase() === 'DISABLED';
     return {
-      id: p.id || p.project_id || p.project_code,
+      id: p.id || p.project_id || p.project_code || `PRJ-${idx + 1}`,
       name: p.name || p.project_name,
       owner: p.owner || p.owner_name || 'Project Owner',
       status: isDis ? 'Disabled' : (p.status || 'Active'),
@@ -390,7 +390,7 @@ export default function AdminDashboardView({
   const [regulatorySourcesLoading, setRegulatorySourcesLoading] = useState(true);
   const [regulatorySourcesError, setRegulatorySourcesError] = useState('');
 
-  const mapRegulatorySourceItem = useCallback((s) => {
+  const mapRegulatorySourceItem = useCallback((s, idx = 0) => {
     const rawStatus = String(s.validation_status || s.status || 'PENDING').toUpperCase();
     let displayStatus = 'Pending Validation';
     let badge = 'bg-[#281d11] text-amber-400 border-amber-800/50';
@@ -412,7 +412,7 @@ export default function AdminDashboardView({
 
     const updatedRaw = s.updated_at || s.validated_at || s.created_at;
     return {
-      id: s.id,
+      id: s.id ?? s.source_id ?? s.source_code ?? `SRC-${idx + 1}`,
       sourceCode: s.source_code || (s.id ? `SRC-${s.id}` : 'SRC'),
       title: s.source_title || s.title || 'Untitled Regulatory Source',
       applicability: s.applicability_notes || s.applicability_rationale || s.relevance || 'Human-reviewed applicability notes',
@@ -692,7 +692,7 @@ export default function AdminDashboardView({
             (log.result || log.status || '').toUpperCase() === 'BLOCKED';
 
           return {
-            id: log.id || log.event_id || idx,
+            id: log.id ?? log.event_id ?? `AUDIT-${idx + 1}`,
             timestamp: log.created_at
               ? new Date(log.created_at).toLocaleString('en-GB')
               : (log.timestamp || 'Recent'),
@@ -1528,8 +1528,8 @@ export default function AdminDashboardView({
                           </td>
                         </tr>
                       ) : (
-                        filteredUsers.map((user) => (
-                        <tr key={user.id} className="hover:bg-slate-800/20 transition-colors">
+                        filteredUsers.map((user, idx) => (
+                        <tr key={`${user.id || user.user_id || user.email || 'user'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                           <td className="py-4 px-4 font-bold text-white text-sm">
                             {user.name}
                           </td>
@@ -1661,7 +1661,7 @@ export default function AdminDashboardView({
                           </td>
                         </tr>
                       ) : (
-                        rolesList.map((role) => {
+                        rolesList.map((role, idx) => {
                           const isAdm = (role.name || '').toLowerCase().includes('admin');
                           const isAdv = (role.name || '').toLowerCase().includes('advisor');
                           const targetRoleFilter = isAdm ? 'Admin' : isAdv ? 'Advisor' : 'Builder';
@@ -1673,7 +1673,7 @@ export default function AdminDashboardView({
                           }).length;
 
                           return (
-                            <tr key={role.id || role.name} className="hover:bg-slate-800/20 transition-colors">
+                            <tr key={`${role.id || role.name || 'role'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                               <td className="py-4 px-4 font-bold text-white text-sm">
                                 <div>{role.name}</div>
                                 <span className="text-[11px] text-slate-500 font-mono font-normal">
@@ -1808,8 +1808,8 @@ export default function AdminDashboardView({
                           </td>
                         </tr>
                       ) : (
-                        filteredProjects.map((proj) => (
-                        <tr key={proj.id} className="hover:bg-slate-800/20 transition-colors">
+                        filteredProjects.map((proj, idx) => (
+                        <tr key={`${proj.id || proj.project_id || 'proj'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                           <td className="py-4 px-4">
                             <div className="font-bold text-white text-sm">
                               {proj.name}
@@ -1926,8 +1926,8 @@ export default function AdminDashboardView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 text-xs sm:text-sm">
-                      {filteredAdvisorInvitations.map((inv) => (
-                        <tr key={inv.id} className="hover:bg-slate-800/20 transition-colors">
+                      {filteredAdvisorInvitations.map((inv, idx) => (
+                        <tr key={`${inv.id || inv.invitation_id || 'inv'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                           <td className="py-4 px-6 font-bold text-white whitespace-nowrap">
                             {inv.project}
                           </td>
@@ -2042,8 +2042,8 @@ export default function AdminDashboardView({
                           </td>
                         </tr>
                       ) : (
-                        regulatorySources.map((src) => (
-                        <tr key={src.id} className="hover:bg-slate-800/20 transition-colors">
+                        regulatorySources.map((src, idx) => (
+                        <tr key={`${src.id ?? src.sourceCode ?? 'src'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                           <td className="py-4 px-6">
                             <p className="font-bold text-white whitespace-nowrap">{src.title}</p>
                             <p className="text-[11px] text-slate-400 font-mono mt-0.5 whitespace-nowrap">
@@ -2261,8 +2261,8 @@ export default function AdminDashboardView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 text-xs sm:text-sm">
-                      {filteredAuditLogs.map((log) => (
-                        <tr key={log.id} className="hover:bg-slate-800/20 transition-colors">
+                      {filteredAuditLogs.map((log, idx) => (
+                        <tr key={`${log.id ?? 'audit'}-${idx}`} className="hover:bg-slate-800/20 transition-colors">
                           <td className="py-4 px-6 text-slate-400 whitespace-nowrap font-mono text-xs">
                             {log.timestamp}
                           </td>

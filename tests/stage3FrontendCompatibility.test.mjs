@@ -1016,3 +1016,55 @@ test('Error Handling Regression: Gateway vs Port 8001 distinction, non-401 Admin
   assert.equal(apiMod.getToken(), null);
   assert.equal(mocks.localStorage.getItem('finreg_current_user'), null);
 });
+
+test('DEF-39 Regression: Nested RegulatoryRequirementResponse.source object never renders raw React object child', async () => {
+  const nestedApiRequirement = {
+    requirement_id: 42,
+    requirement_code: 'AMLD-EU-01',
+    requirement_title: 'Customer Due Diligence Thresholds',
+    applicability_status: 'APPLICABLE',
+    requirement_status: 'OPEN',
+    applicability_notes: 'Mandatory for European Union AML/CTF flows.',
+    jurisdiction: null,
+    source_id: 9,
+    source_title: null,
+    source: {
+      id: 9,
+      source_code: 'EU-AMLD6',
+      source_title: 'EU 6th Anti-Money Laundering Directive',
+      issuing_authority: 'European Parliament',
+      jurisdiction: 'European Union',
+      validation_status: 'APPROVED',
+    },
+  };
+
+  const normalized = dashViewMod.normalizeMappedRequirement(nestedApiRequirement, 0, 'European Union');
+  assert.equal(normalized.reqCode, 'AMLD-EU-01');
+  assert.equal(normalized.reqTitle, 'Customer Due Diligence Thresholds');
+  assert.equal(normalized.reqSource, 'EU 6th Anti-Money Laundering Directive');
+  assert.equal(normalized.reqJurisdiction, 'European Union');
+  assert.equal(normalized.reqAppStatus, 'APPLICABLE');
+  assert.equal(normalized.reqStatus, 'OPEN');
+  assert.equal(normalized.reqNotes, 'Mandatory for European Union AML/CTF flows.');
+  for (const field of ['reqCode', 'reqTitle', 'reqSource', 'reqJurisdiction', 'reqAppStatus', 'reqStatus', 'reqNotes']) {
+    assert.equal(typeof normalized[field], 'string');
+  }
+
+  // Fallback when source only provides issuing_authority without source_title
+  const fallbackAuthority = dashViewMod.normalizeMappedRequirement(
+    {
+      code: 'EBA-02',
+      title: 'Outsourcing Guidelines',
+      source: { issuing_authority: 'EBA' },
+    },
+    1,
+    'United Kingdom'
+  );
+  assert.equal(fallbackAuthority.reqSource, 'EBA');
+  assert.equal(fallbackAuthority.reqJurisdiction, 'United Kingdom');
+
+  // Verify DashboardView gates background /attachments calls to Project Details -> Documents
+  const dashSrc = await fs.readFile(path.join(FRONTEND_ROOT, 'src/components/DashboardView.jsx'), 'utf8');
+  assert.ok(dashSrc.includes("activeTab !== 'Project Details' || projectSubTab !== 'Documents'"));
+  assert.ok(dashSrc.includes('normalizeMappedRequirement(req, idx, selectedProject?.jurisdiction)'));
+});

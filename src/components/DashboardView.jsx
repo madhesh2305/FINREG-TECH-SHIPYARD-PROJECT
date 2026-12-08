@@ -81,6 +81,73 @@ export function formatAttachmentUploadToast(uploaded, fallbackFilename = 'docume
   return `Document "${filename}" uploaded (${statusText}).`;
 }
 
+export function toRequirementDisplayText(value, fallback = '') {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || fallback;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (value && typeof value === 'object') {
+    const candidate =
+      value.source_title ||
+      value.title ||
+      value.requirement_title ||
+      value.name ||
+      value.label ||
+      value.issuing_authority ||
+      value.authority ||
+      value.source_code ||
+      value.code ||
+      '';
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return fallback;
+}
+
+export function normalizeMappedRequirement(req = {}, idx = 0, projectJurisdiction = '') {
+  const rawSource = req?.source;
+  const sourceObjTitle =
+    rawSource && typeof rawSource === 'object'
+      ? toRequirementDisplayText(rawSource, '')
+      : '';
+  const sourceLabel =
+    sourceObjTitle ||
+    toRequirementDisplayText(req?.source_title, '') ||
+    (typeof rawSource === 'string' ? toRequirementDisplayText(rawSource, '') : '') ||
+    toRequirementDisplayText(req?.authority, '') ||
+    toRequirementDisplayText(req?.source_code, '') ||
+    'Curated Regulatory Source';
+
+  const jurisdictionFromSource =
+    rawSource && typeof rawSource === 'object'
+      ? toRequirementDisplayText(rawSource.jurisdiction, '')
+      : '';
+
+  return {
+    key: req?.id || req?.requirement_id || req?.requirement_code || req?.code || idx,
+    reqCode: toRequirementDisplayText(req?.requirement_code ?? req?.code, `REQ-${idx + 1}`),
+    reqTitle: toRequirementDisplayText(
+      req?.requirement_title ?? req?.title ?? req?.requirement,
+      'Regulatory Requirement'
+    ),
+    reqSource: sourceLabel,
+    reqJurisdiction:
+      toRequirementDisplayText(req?.jurisdiction, '') ||
+      jurisdictionFromSource ||
+      toRequirementDisplayText(projectJurisdiction, '—'),
+    reqAppStatus: toRequirementDisplayText(req?.applicability_status, 'UNDER_REVIEW'),
+    reqStatus: toRequirementDisplayText(req?.requirement_status ?? req?.status, 'OPEN'),
+    reqNotes: toRequirementDisplayText(
+      req?.applicability_notes ?? req?.applicability ?? req?.requirement_text ?? req?.description ?? req?.rationale,
+      ''
+    ),
+  };
+}
+
 export function ProjectDocumentsSection({
   uploadDocCategory,
   onChangeUploadCategory,
@@ -644,6 +711,12 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
   useEffect(() => {
     let isMounted = true;
     async function loadAttachments() {
+      if (activeTab !== 'Project Details' || projectSubTab !== 'Documents') {
+        if (isMounted) {
+          setAttachmentLoadError(null);
+        }
+        return;
+      }
       const targetProj = selectedProject || allProjects[0];
       const pid = targetProj?.project_id || targetProj?.id;
       if (!pid) {
@@ -668,7 +741,7 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
     return () => {
       isMounted = false;
     };
-  }, [selectedProject, allProjects, projectSubTab]);
+  }, [activeTab, selectedProject, allProjects, projectSubTab]);
 
   const handleDocUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -987,12 +1060,21 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
       isDarkMode ? 'bg-[#121214] text-slate-100' : 'bg-[#e2e8f0] text-slate-800'
     }`}>
       {/* Toast Notification Banner */}
-      {toastMessage && (
-        <div className="fixed top-16 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 animate-fadeIn font-semibold text-xs sm:text-sm">
-          <CheckCircle2 className="w-5 h-5 text-white shrink-0" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
+      {toastMessage && (() => {
+        const isErrorToast = /fail|unable|cannot|required|please\s|error/i.test(String(toastMessage));
+        return (
+          <div className={`fixed top-16 right-6 z-50 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 animate-fadeIn font-semibold text-xs sm:text-sm ${
+            isErrorToast ? 'bg-rose-600' : 'bg-emerald-600'
+          }`}>
+            {isErrorToast ? (
+              <AlertTriangle className="w-5 h-5 text-white shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-5 h-5 text-white shrink-0" />
+            )}
+            <span>{toastMessage}</span>
+          </div>
+        );
+      })()}
 
       {/* Top Header Navbar */}
       <header className={`w-full border-b px-4 sm:px-6 py-3 flex items-center justify-between sticky top-0 z-40 transition-colors duration-300 ${
@@ -2865,16 +2947,19 @@ export default function DashboardView({ isDarkMode, onToggleTheme, onSignOut, cu
                     ) : (
                       <div className="space-y-3">
                         {projectRequirementsList.map((req, idx) => {
-                          const reqCode = req.requirement_code || req.code || `REQ-${idx + 1}`;
-                          const reqTitle = req.title || req.requirement || 'Regulatory Requirement';
-                          const reqSource = req.source || req.source_title || req.authority || 'Curated Regulatory Source';
-                          const reqJurisdiction = req.jurisdiction || selectedProject?.jurisdiction || '—';
-                          const reqAppStatus = req.applicability_status || 'UNDER_REVIEW';
-                          const reqStatus = req.requirement_status || req.status || 'OPEN';
-                          const reqNotes = req.applicability || req.description || req.rationale || '';
+                          const {
+                            key: reqKey,
+                            reqCode,
+                            reqTitle,
+                            reqSource,
+                            reqJurisdiction,
+                            reqAppStatus,
+                            reqStatus,
+                            reqNotes,
+                          } = normalizeMappedRequirement(req, idx, selectedProject?.jurisdiction);
                           return (
                             <div
-                              key={req.id || reqCode || idx}
+                              key={reqKey}
                               className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#141418] space-y-2"
                             >
                               <div className="flex flex-wrap items-start justify-between gap-2">
