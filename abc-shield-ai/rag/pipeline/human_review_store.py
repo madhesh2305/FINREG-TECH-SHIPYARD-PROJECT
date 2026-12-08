@@ -203,31 +203,76 @@ class HumanReviewStore:
         return " ".join(parts)
 
     @staticmethod
-    def _row_to_item(row: sqlite3.Row) -> HumanReviewItem:
+    def _safe_json_id_list(raw_val: Any, column_name: str, review_id: Optional[str]) -> List[str]:
+        """Parse a JSON list column safely, logging and returning [] on malformed SQLite payloads."""
+        if raw_val is None or raw_val == "":
+            return []
+        if isinstance(raw_val, list):
+            return [str(x) for x in raw_val if x is not None]
+        try:
+            parsed = json.loads(raw_val)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Malformed JSON in HumanReviewStore column '%s' for review_id=%s: %s",
+                column_name,
+                review_id,
+                exc,
+            )
+            return []
+        if not isinstance(parsed, list):
+            logger.warning(
+                "Expected JSON list in HumanReviewStore column '%s' for review_id=%s, got %s",
+                column_name,
+                review_id,
+                type(parsed).__name__,
+            )
+            return []
+        return [str(x) for x in parsed if x is not None]
+
+    @classmethod
+    def _row_to_item(cls, row: sqlite3.Row) -> HumanReviewItem:
         keys = row.keys()
+        review_id = row["review_id"]
+        if not isinstance(review_id, str) or not review_id.strip():
+            raise HumanReviewPersistenceError("Malformed HumanReviewStore row: missing review_id.")
+        raw_status = str(row["status"] or "").strip().upper()
+        if raw_status not in ALLOWED_REVIEW_TRANSITIONS:
+            logger.warning(
+                "Unexpected review status '%s' stored for review_id=%s; defaulting safely to OPEN.",
+                raw_status,
+                review_id,
+            )
+            raw_status = HumanReviewStatus.OPEN.value
+
+        raw_occ = row["occurrence_count"]
+        try:
+            occ_count = max(1, int(raw_occ if raw_occ is not None else 1))
+        except (TypeError, ValueError):
+            occ_count = 1
+
         return HumanReviewItem(
-            review_id=row["review_id"],
-            project_id=row["project_id"],
-            tenant_id=row["tenant_id"] if "tenant_id" in keys else None,
-            scope_type=row["scope_type"],
+            review_id=review_id,
+            project_id=cls._normalize_project_id(row["project_id"]),
+            tenant_id=cls._normalize_project_id(row["tenant_id"]) if "tenant_id" in keys else None,
+            scope_type=str(row["scope_type"] or ("TENANT" if cls._normalize_project_id(row["project_id"]) else "PUBLIC")),
             request_id=row["request_id"],
-            query=row["query"],
-            response_status=row["response_status"],
+            query=str(row["query"] or ""),
+            response_status=str(row["response_status"] or "UNKNOWN"),
             external_status=row["external_status"],
             gap_type=row["gap_type"],
-            reason=row["reason"],
-            retrieved_chunk_ids=json.loads(row["retrieved_chunk_ids"] or "[]"),
-            retrieved_record_ids=json.loads(row["retrieved_record_ids"] or "[]"),
+            reason=str(row["reason"] or ""),
+            retrieved_chunk_ids=cls._safe_json_id_list(row["retrieved_chunk_ids"], "retrieved_chunk_ids", review_id),
+            retrieved_record_ids=cls._safe_json_id_list(row["retrieved_record_ids"], "retrieved_record_ids", review_id),
             approved_evidence_count=int(row["approved_evidence_count"] or 0),
             candidate_evidence_count=int(row["candidate_evidence_count"] or 0),
-            conflict_ids=json.loads(row["conflict_ids"] or "[]"),
-            status=row["status"],
+            conflict_ids=cls._safe_json_id_list(row["conflict_ids"], "conflict_ids", review_id),
+            status=raw_status,
             reviewer_notes=row["reviewer_notes"],
             reviewed_by=row["reviewed_by"],
-            occurrence_count=int(row["occurrence_count"] or 1),
-            dedup_key=row["dedup_key"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            occurrence_count=occ_count,
+            dedup_key=str(row["dedup_key"] or ""),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
         )
 
     def enqueue_from_response(
@@ -365,6 +410,10 @@ class HumanReviewStore:
 
         clean_pid = self._normalize_project_id(project_id)
         clean_tid = self._normalize_project_id(tenant_id)
+        if not public_only and project_id is not None and clean_pid is None:
+            logger.warning("Fail-closed list_reviews: empty/whitespace project_id supplied with public_only=False.")
+            return []
+
         if public_only:
             clauses.append("project_id IS NULL")
         elif clean_pid is not None:
@@ -396,17 +445,20 @@ class HumanReviewStore:
 
     def get_review(self, review_id: str) -> Optional[HumanReviewItem]:
         """Fetch a single Human Review Queue item by review_id."""
+        clean_rid = review_id.strip() if isinstance(review_id, str) else ""
+        if not clean_rid:
+            return None
         with self._lock:
             try:
                 with self._connect() as conn:
                     row = conn.execute(
                         "SELECT * FROM human_review_items WHERE review_id = ?",
-                        (review_id,),
+                        (clean_rid,),
                     ).fetchone()
                     return self._row_to_item(row) if row is not None else None
             except sqlite3.Error as exc:
                 raise HumanReviewPersistenceError(
-                    f"Failed to load review item '{review_id}': {exc}"
+                    f"Failed to load review item '{clean_rid}': {exc}"
                 ) from exc
 
     def update_status(
@@ -417,17 +469,22 @@ class HumanReviewStore:
         reviewed_by: Optional[str] = None,
     ) -> Optional[HumanReviewItem]:
         """Transition a persisted Human Review Queue item to a valid target status."""
+        clean_rid = review_id.strip() if isinstance(review_id, str) else ""
+        if not clean_rid:
+            return None
         target = (new_status or "").strip().upper()
         if target not in ALLOWED_REVIEW_TRANSITIONS:
             raise ValueError(f"Unsupported review status '{new_status}'.")
 
+        clean_notes = reviewer_notes.strip() if isinstance(reviewer_notes, str) and reviewer_notes.strip() else None
+        clean_reviewer = reviewed_by.strip() if isinstance(reviewed_by, str) and reviewed_by.strip() else None
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             try:
                 with self._connect() as conn:
                     row = conn.execute(
                         "SELECT * FROM human_review_items WHERE review_id = ?",
-                        (review_id,),
+                        (clean_rid,),
                     ).fetchone()
                     if row is None:
                         return None
@@ -435,7 +492,7 @@ class HumanReviewStore:
                     current = row["status"]
                     if target != current and target not in ALLOWED_REVIEW_TRANSITIONS.get(current, set()):
                         raise InvalidReviewTransitionError(
-                            f"Invalid status transition from '{current}' to '{target}' for review '{review_id}'."
+                            f"Invalid status transition from '{current}' to '{target}' for review '{clean_rid}'."
                         )
 
                     conn.execute(
@@ -447,17 +504,25 @@ class HumanReviewStore:
                             updated_at = ?
                         WHERE review_id = ?
                         """,
-                        (target, reviewer_notes, reviewed_by, now, review_id),
+                        (target, clean_notes, clean_reviewer, now, clean_rid),
                     )
                     conn.commit()
                     updated = conn.execute(
                         "SELECT * FROM human_review_items WHERE review_id = ?",
-                        (review_id,),
+                        (clean_rid,),
                     ).fetchone()
+                    logger.info(
+                        "Transitioned Human Review item '%s' (%s -> %s, project_id=%s, reviewed_by=%s)",
+                        clean_rid,
+                        current,
+                        target,
+                        row["project_id"],
+                        clean_reviewer,
+                    )
                     return self._row_to_item(updated)
             except InvalidReviewTransitionError:
                 raise
             except sqlite3.Error as exc:
                 raise HumanReviewPersistenceError(
-                    f"Failed to update Human Review Queue item '{review_id}': {exc}"
+                    f"Failed to update Human Review Queue item '{clean_rid}': {exc}"
                 ) from exc

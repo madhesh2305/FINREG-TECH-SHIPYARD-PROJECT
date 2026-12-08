@@ -401,12 +401,12 @@ def test_phase4_tenant_retrieval_separation_and_prj_fcfba0_empty(tmp_path):
         reset_grounded_generator()
 
 
-def test_phase5_purge_route_404_and_safe_disposable_tenant_purge(tmp_path):
-    """Defect 3: Confirm /internal/v1/tenant/projects/purge returns 404 while safe tenant purge protects canonical stores."""
+def test_phase5_purge_route_requires_signed_auth_and_safe_disposable_tenant_purge(tmp_path):
+    """Defect 3: Confirm /internal/v1/tenant/projects/purge enforces signed auth (401 unauthenticated) while safe tenant purge protects canonical stores."""
     reset_grounded_generator()
     with TestClient(app) as client:
-        res = client.post("/internal/v1/tenant/projects/purge", json={"project_id": "PRJ-DISPOSABLE-TEST"})
-        assert res.status_code == 404
+        res = client.post("/internal/v1/tenant/projects/purge", json={"project_id": "PRJ-DISPOSABLE-TEST", "fence_epoch": 1})
+        assert res.status_code == 401
 
     # Verify underlying tenant purge helper works ONLY on disposable tenant store and protects canonical store
     tenant_store = ChromaVectorStore(

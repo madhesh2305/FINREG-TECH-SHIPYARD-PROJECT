@@ -50,6 +50,17 @@ class AppSettings(BaseSettings):
     # Persistent SQLite store for AI/RAG Human Review Queue records
     human_review_db_path: Path = ROOT_DIR / "data" / "human_review_queue.sqlite3"
 
+    # Persistent SQLite store for project purge fences and internal nonce replay protection
+    purge_fence_db_path: Path = ROOT_DIR / "data" / "purge_fence.sqlite3"
+
+    # Internal signed-request authentication configuration (matches Main Backend gateway)
+    require_service_auth: bool = True
+    internal_service_secret: Optional[str] = None
+    internal_service_key_id: str = "k1"
+    internal_service_previous_secrets: Optional[str] = None
+    internal_service_allowed_ids: str = "finreg-backend-gateway"
+    internal_timestamp_skew_seconds: int = 300
+
     # Embedding
     embedding_model_name: str = "all-MiniLM-L6-v2"
 
@@ -85,6 +96,7 @@ class AppSettings(BaseSettings):
         "chroma_persist_dir",
         "tenant_chroma_persist_dir",
         "human_review_db_path",
+        "purge_fence_db_path",
         "data_raw_dir",
         "data_processed_dir",
         mode="after",

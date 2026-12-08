@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from rag.ingestion.schemas import RegulatoryChunk
+from rag.ingestion.schemas import RegulatoryChunk, is_sme_approved
 from rag.retrieval.embeddings import EmbeddingManager
 from rag.retrieval.vector_store import ChromaVectorStore
 
@@ -65,8 +65,34 @@ class TenantDocumentIndexer:
             regulator = str(doc.get("regulator") or f"Project {clean_pid}").strip()
             jurisdiction = str(doc.get("jurisdiction") or "UK").strip()
             section_article = str(doc.get("section_article") or f"Section {doc_idx}").strip()
-            validation_status = str(doc.get("validation_status") or "Approved").strip()
-            is_approved = bool(doc.get("is_approved_for_rag", False))
+            raw_status = doc.get("validation_status")
+            validation_status = (
+                raw_status.strip()
+                if isinstance(raw_status, str) and raw_status.strip()
+                else "Candidate - Awaiting Approval"
+            )
+            raw_approved = doc.get("is_approved_for_rag")
+            strict_approved = (
+                isinstance(raw_approved, bool)
+                and raw_approved is True
+                and is_sme_approved(validation_status)
+            )
+            if raw_approved is True and not strict_approved:
+                logger.warning(
+                    "Fail-closed approval override in TenantDocumentIndexer for chunk '%s': "
+                    "validation_status=%r is not SME-approved.",
+                    chunk_id,
+                    validation_status,
+                )
+            elif raw_approved is not None and not isinstance(raw_approved, bool):
+                logger.warning(
+                    "Fail-closed approval override in TenantDocumentIndexer for chunk '%s': "
+                    "invalid non-boolean is_approved_for_rag type=%s.",
+                    chunk_id,
+                    type(raw_approved).__name__,
+                )
+            raw_chunk_idx = doc.get("chunk_index", 0)
+            raw_total_chunks = doc.get("total_chunks", 1)
 
             chunk = RegulatoryChunk(
                 chunk_id=chunk_id,
@@ -78,15 +104,22 @@ class TenantDocumentIndexer:
                 section_article=section_article,
                 title=title,
                 text=text,
-                text_type="tenant_document",
+                text_type=str(doc.get("text_type") or "tenant_document").strip(),
                 requirement=str(doc.get("requirement") or text).strip(),
                 topic=doc.get("topic") or "Tenant Compliance Policy",
                 official_source=doc.get("official_source"),
+                version_date=doc.get("version_date"),
+                effective_date=doc.get("effective_date"),
                 validation_status=validation_status,
-                is_approved_for_rag=is_approved,
-                chunk_index=0,
-                total_chunks=1,
+                validation_date=doc.get("validation_date"),
+                authority_level=doc.get("authority_level"),
+                source_type=doc.get("source_type"),
+                is_approved_for_rag=strict_approved,
+                chunk_index=int(raw_chunk_idx) if isinstance(raw_chunk_idx, int) and not isinstance(raw_chunk_idx, bool) else 0,
+                total_chunks=int(raw_total_chunks) if isinstance(raw_total_chunks, int) and not isinstance(raw_total_chunks, bool) else 1,
             )
+            # Enforce dual-condition approval strictly after model validation
+            chunk.is_approved_for_rag = strict_approved
             chunks.append(chunk)
 
         embeddings = self.embedding_manager.embed_texts([c.text for c in chunks])

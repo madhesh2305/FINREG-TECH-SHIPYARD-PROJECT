@@ -8,7 +8,9 @@ from typing import List, Optional
 import logging
 from pydantic import BaseModel, Field
 
+from rag.ingestion.schemas import is_sme_approved
 from rag.retrieval.retriever import RegulatoryRetriever, RetrievalResult
+from rag.retrieval.vector_store import ChromaVectorStore
 from rag.generation.llm_interface import BaseLLMProvider, get_llm_provider
 from rag.generation.prompts import (
     SYSTEM_GROUNDING_PROMPT,
@@ -120,10 +122,10 @@ class GroundedGenerator:
         Returns:
             GroundedResponse with structured fields and safety warnings.
         """
-        clean_query = query.strip()
+        clean_query = query.strip() if isinstance(query, str) else ""
         if not clean_query:
             return GroundedResponse(
-                query=query,
+                query=query if isinstance(query, str) else "",
                 answer="No query provided. Please specify a regulatory question.",
                 evidence_used=[],
                 confidence_status="INSUFFICIENT_EVIDENCE",
@@ -132,7 +134,7 @@ class GroundedGenerator:
                 evidence_count=0,
             )
 
-        # 1. Retrieve evidence chunks from vector database if not pre-supplied
+        # 1. Retrieve evidence chunks from vector database if not pre-supplied, or enforce gates on pre-supplied chunks
         if evidence_chunks is None:
             retrieve_kwargs = {
                 "query": clean_query,
@@ -145,6 +147,15 @@ class GroundedGenerator:
             if tenant_id is not None:
                 retrieve_kwargs["tenant_id"] = tenant_id
             evidence_chunks = self.retriever.retrieve(**retrieve_kwargs)
+        else:
+            evidence_chunks = self._filter_supplied_evidence(
+                evidence_chunks=evidence_chunks,
+                filter_approved_only=filter_approved_only,
+                jurisdiction=jurisdiction,
+                project_id=project_id,
+                tenant_only=tenant_only,
+                tenant_id=tenant_id,
+            )
 
         # 2. Safety Rule: Handle empty retrieval WITHOUT calling the LLM
         if not evidence_chunks:
@@ -298,10 +309,27 @@ class GroundedGenerator:
         chunk_ids = [c.chunk_id for c in evidence_chunks]
 
         # 5. Call provider-independent LLM
-        raw_answer = self.llm_provider.generate(
-            prompt=user_prompt,
-            system_prompt=SYSTEM_GROUNDING_PROMPT,
-        )
+        try:
+            raw_answer = self.llm_provider.generate(
+                prompt=user_prompt,
+                system_prompt=SYSTEM_GROUNDING_PROMPT,
+            )
+        except Exception as exc:
+            logger.exception(
+                "LLM generation failed (project_id=%s, evidence_count=%d, filter_approved_only=%s): %s",
+                project_id,
+                len(evidence_chunks),
+                filter_approved_only,
+                exc,
+            )
+            raise
+
+        if not isinstance(raw_answer, str) or not raw_answer.strip():
+            logger.warning(
+                "LLM provider returned empty/non-string response (type=%s); failing closed to INSUFFICIENT_EVIDENCE.",
+                type(raw_answer).__name__,
+            )
+            raw_answer = "The available regulatory evidence is insufficient to answer this question."
 
         # 6. Determine grounding status
         answer_lower = raw_answer.lower()
@@ -352,6 +380,42 @@ class GroundedGenerator:
             conflicts=conflicts,
         )
 
+    @staticmethod
+    def _filter_supplied_evidence(
+        evidence_chunks: List[RetrievalResult],
+        filter_approved_only: bool = False,
+        jurisdiction: Optional[str] = None,
+        project_id: Optional[str] = None,
+        tenant_only: bool = False,
+        tenant_id: Optional[str] = None,
+    ) -> List[RetrievalResult]:
+        """Apply retrieval approval, jurisdiction, and project/tenant boundary gates to pre-supplied chunks."""
+        clean_pid = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+        clean_tid = tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
+        if tenant_only and not clean_pid:
+            logger.warning("Fail-closed on pre-supplied chunks: tenant_only=True requires valid project_id.")
+            return []
+
+        valid_items = [c for c in evidence_chunks if isinstance(c, RetrievalResult)]
+        filtered = RegulatoryRetriever._filter_jurisdiction_and_approval(
+            valid_items,
+            filter_approved_only=filter_approved_only,
+            jurisdiction=jurisdiction,
+        )
+        scoped: List[RetrievalResult] = []
+        for chunk in filtered:
+            chunk_pid = chunk.project_id.strip() if isinstance(chunk.project_id, str) and chunk.project_id.strip() else None
+            chunk_tid = chunk.tenant_id.strip() if isinstance(chunk.tenant_id, str) and chunk.tenant_id.strip() else None
+            if clean_pid:
+                if chunk_pid == clean_pid:
+                    if clean_tid is None or chunk_tid == clean_tid:
+                        scoped.append(chunk)
+                elif not tenant_only and chunk_pid is None and chunk.is_approved_for_rag is True and is_sme_approved(chunk.validation_status):
+                    scoped.append(chunk)
+            else:
+                scoped.append(chunk)
+        return scoped
+
     def generate_structured_response(
         self,
         query: str,
@@ -370,16 +434,21 @@ class GroundedGenerator:
         """
         from rag.output.response_builder import StructuredResponseBuilder
 
-        clean_query = query.strip()
+        clean_query = query.strip() if isinstance(query, str) else ""
         if not clean_query:
-            resp = self.generate_response(query=query, project_id=project_id, tenant_only=tenant_only)
+            resp = self.generate_response(
+                query=query if isinstance(query, str) else "",
+                filter_approved_only=filter_approved_only,
+                project_id=project_id,
+                tenant_only=tenant_only,
+            )
             return StructuredResponseBuilder.build(
                 grounded_response=resp,
                 retrieved_chunks=[],
                 request_id=request_id,
             )
 
-        # Single retrieval step if not pre-supplied
+        # Single retrieval step if not pre-supplied, or enforce gates on pre-supplied chunks
         if evidence_chunks is None:
             retrieve_kwargs = {
                 "query": clean_query,
@@ -392,6 +461,15 @@ class GroundedGenerator:
             if tenant_id is not None:
                 retrieve_kwargs["tenant_id"] = tenant_id
             evidence_chunks = self.retriever.retrieve(**retrieve_kwargs)
+        else:
+            evidence_chunks = self._filter_supplied_evidence(
+                evidence_chunks=evidence_chunks,
+                filter_approved_only=filter_approved_only,
+                jurisdiction=jurisdiction,
+                project_id=project_id,
+                tenant_only=tenant_only,
+                tenant_id=tenant_id,
+            )
 
         # Generate response using retrieved chunks
         grounded_resp = self.generate_response(

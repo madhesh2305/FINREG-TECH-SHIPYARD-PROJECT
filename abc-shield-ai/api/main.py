@@ -22,6 +22,7 @@ from api.routes.health import router as health_router
 from api.routes.query import router as query_router, execute_query
 from api.routes.compare import router as compare_router
 from api.routes.human_reviews import router as human_reviews_router
+from api.routes.internal_tenant import router as internal_tenant_router
 from api.dependencies import get_grounded_generator
 from rag.output.structured_response import StructuredAIResponse
 from config.settings import settings
@@ -106,6 +107,7 @@ app.include_router(health_router)
 app.include_router(query_router)
 app.include_router(compare_router)
 app.include_router(human_reviews_router)
+app.include_router(internal_tenant_router)
 
 # Register root-level fallback routes for Builder and Backend integration
 app.add_api_route("/rag/analyze", execute_query, methods=["POST"], response_model=StructuredAIResponse, include_in_schema=False)

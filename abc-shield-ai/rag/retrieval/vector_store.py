@@ -7,6 +7,7 @@ Uses local persistence under data/processed/chroma_db/.
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import logging
+import math
 
 from rag.ingestion.schemas import RegulatoryChunk
 
@@ -154,6 +155,27 @@ class ChromaVectorStore:
             for c in chunks
         ]
 
+        clean_pid = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+        if clean_pid and self.collection_name not in self.PROTECTED_PUBLIC_COLLECTIONS and hasattr(collection, "get"):
+            try:
+                existing = collection.get(ids=ids, include=["metadatas"])
+                existing_ids = existing.get("ids") if isinstance(existing, dict) else None
+                existing_metas = existing.get("metadatas") if isinstance(existing, dict) else None
+                if isinstance(existing_ids, list) and isinstance(existing_metas, list):
+                    for eid, emeta in zip(existing_ids, existing_metas):
+                        if isinstance(emeta, dict):
+                            ep_raw = emeta.get("project_id")
+                            existing_pid = ep_raw.strip() if isinstance(ep_raw, str) and ep_raw.strip() else None
+                            if existing_pid and existing_pid != clean_pid:
+                                raise PermissionError(
+                                    f"Refusing to overwrite chunk '{eid}' owned by project '{existing_pid}' "
+                                    f"from project '{clean_pid}'."
+                                )
+            except PermissionError:
+                raise
+            except Exception as exc:
+                logger.warning("Pre-upsert ownership check could not read existing ids cleanly: %s", exc)
+
         # Use upsert so repeated runs are idempotent
         collection.upsert(
             ids=ids,
@@ -226,26 +248,52 @@ class ChromaVectorStore:
         if where:
             query_kwargs["where"] = where
 
-        results = collection.query(**query_kwargs)
+        try:
+            results = collection.query(**query_kwargs)
+        except Exception as exc:
+            logger.exception(
+                "ChromaDB query failed on collection '%s' (top_k=%d, has_where=%s): %s",
+                self.collection_name,
+                safe_n,
+                bool(where),
+                exc,
+            )
+            raise
 
         formatted_results = []
-        if not results or not results["ids"] or not results["ids"][0]:
+        if not isinstance(results, dict) or not results.get("ids") or not results["ids"][0]:
             return formatted_results
 
         ids = results["ids"][0]
-        docs = results["documents"][0] if results.get("documents") else [""] * len(ids)
-        metas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(ids)
-        distances = results["distances"][0] if results.get("distances") else [0.0] * len(ids)
+        raw_docs = (results.get("documents") or [None])[0]
+        raw_metas = (results.get("metadatas") or [None])[0]
+        raw_distances = (results.get("distances") or [None])[0]
 
-        for chunk_id, doc, meta, dist in zip(ids, docs, metas, distances):
+        for idx, chunk_id in enumerate(ids):
+            if not isinstance(chunk_id, str) or not chunk_id.strip():
+                continue
+            doc = raw_docs[idx] if isinstance(raw_docs, list) and idx < len(raw_docs) and raw_docs[idx] is not None else ""
+            meta_raw = raw_metas[idx] if isinstance(raw_metas, list) and idx < len(raw_metas) else None
+            meta = meta_raw if isinstance(meta_raw, dict) else {}
+            dist_raw = raw_distances[idx] if isinstance(raw_distances, list) and idx < len(raw_distances) else None
+
+            safe_dist: Optional[float] = None
+            if dist_raw is not None and not isinstance(dist_raw, bool):
+                try:
+                    parsed_dist = float(dist_raw)
+                    if math.isfinite(parsed_dist):
+                        safe_dist = parsed_dist
+                except (TypeError, ValueError):
+                    safe_dist = None
+
             # For cosine distance, distance = 1 - cosine_similarity (range 0 to 2)
             # Similarity score = 1 - distance (normalized 0 to 1 for positive similarities)
-            similarity = max(0.0, 1.0 - float(dist)) if dist is not None else 0.0
+            similarity = max(0.0, 1.0 - safe_dist) if safe_dist is not None else 0.0
             formatted_results.append({
                 "chunk_id": chunk_id,
-                "text": doc,
+                "text": str(doc),
                 "metadata": meta,
-                "distance": dist,
+                "distance": safe_dist if safe_dist is not None else 0.0,
                 "similarity_score": round(similarity, 4),
             })
 

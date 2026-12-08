@@ -9,12 +9,22 @@ from pathlib import Path
 from typing import Optional
 import logging
 
+from fastapi import HTTPException, Request, status
+
 from rag.generation.grounded_generator import GroundedGenerator
 from rag.retrieval.retriever import RegulatoryRetriever
 from rag.retrieval.vector_store import ChromaVectorStore
 from rag.retrieval.embeddings import EmbeddingManager
 from rag.conflict.conflict_detector import ConflictDetector
 from rag.pipeline.human_review_store import HumanReviewStore
+from rag.security.internal_auth import (
+    CORPUS_PROJECT_TENANT_ONLY,
+    InternalAuthContext,
+    InternalAuthError,
+    compute_grant_sha256,
+    verify_internal_signed_request,
+)
+from rag.security.purge_fence import PurgeFenceRegistry
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -22,6 +32,7 @@ logger = logging.getLogger(__name__)
 _grounded_generator_instance: Optional[GroundedGenerator] = None
 _tenant_vector_store_instance: Optional[ChromaVectorStore] = None
 _human_review_store_instance: Optional[HumanReviewStore] = None
+_purge_fence_registry_instance: Optional[PurgeFenceRegistry] = None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -114,6 +125,64 @@ def reset_human_review_store() -> None:
     _human_review_store_instance = None
 
 
+def get_purge_fence_registry() -> PurgeFenceRegistry:
+    """Retrieve or initialize the persistent SQLite PurgeFenceRegistry singleton."""
+    global _purge_fence_registry_instance
+    if _purge_fence_registry_instance is None:
+        raw_path = getattr(settings, "purge_fence_db_path", "data/purge_fence.sqlite3")
+        db_path = _resolve_db_path(raw_path)
+        _purge_fence_registry_instance = PurgeFenceRegistry(db_path=db_path)
+    return _purge_fence_registry_instance
+
+
+def reset_purge_fence_registry() -> None:
+    """Reset cached PurgeFenceRegistry singleton (used when reconfiguring paths in tests)."""
+    global _purge_fence_registry_instance
+    _purge_fence_registry_instance = None
+
+
+async def require_internal_signed_purge_auth(request: Request) -> InternalAuthContext:
+    """FastAPI dependency enforcing backend HMAC-SHA256 signed-request authentication."""
+    require_auth = bool(getattr(settings, "require_service_auth", True))
+    env_name = str(getattr(settings, "environment", "development")).strip().lower()
+    if not require_auth and env_name == "development":
+        verified_pid = (request.headers.get("x-verified-project-id") or "").strip() or None
+        verified_uid = (request.headers.get("x-verified-user-id") or "").strip() or "dev:bypass"
+        return InternalAuthContext(
+            service_id=(request.headers.get("x-internal-service-id") or "").strip() or "dev-bypass",
+            key_id=(request.headers.get("x-internal-key-id") or "k1").strip(),
+            timestamp=0,
+            nonce="dev-bypass",
+            verified_user_id=verified_uid,
+            verified_project_id=verified_pid,
+            corpus_scope=(request.headers.get("x-corpus-scope") or CORPUS_PROJECT_TENANT_ONLY).strip(),
+            project_authz_epoch=0,
+            authz_mode="SCOPED_EMPTY",
+            authz_count=0,
+            authz_grant_id="",
+            authz_grant_sha256=compute_grant_sha256(()),
+        )
+
+    body_bytes = await request.body()
+    registry = get_purge_fence_registry()
+    try:
+        return verify_internal_signed_request(
+            method=request.method,
+            path=request.url.path,
+            query_string=request.url.query or "",
+            headers=request.headers,
+            body_bytes=body_bytes,
+            fence_registry=registry,
+            primary_secret=getattr(settings, "internal_service_secret", None),
+            primary_key_id=getattr(settings, "internal_service_key_id", "k1"),
+            previous_secrets_raw=getattr(settings, "internal_service_previous_secrets", None),
+            allowed_service_ids_raw=getattr(settings, "internal_service_allowed_ids", "finreg-backend-gateway"),
+            max_timestamp_skew_seconds=getattr(settings, "internal_timestamp_skew_seconds", 300),
+        )
+    except InternalAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
 def get_grounded_generator() -> GroundedGenerator:
     """Retrieve or initialize the shared singleton GroundedGenerator instance.
 
@@ -146,10 +215,11 @@ def get_grounded_generator() -> GroundedGenerator:
 
 def reset_grounded_generator() -> None:
     """Reset shared singletons for cache busting or re-configuration."""
-    global _grounded_generator_instance, _tenant_vector_store_instance, _human_review_store_instance
+    global _grounded_generator_instance, _tenant_vector_store_instance, _human_review_store_instance, _purge_fence_registry_instance
     _grounded_generator_instance = None
     _tenant_vector_store_instance = None
     _human_review_store_instance = None
+    _purge_fence_registry_instance = None
 
 
 def check_chromadb_connectivity() -> bool:

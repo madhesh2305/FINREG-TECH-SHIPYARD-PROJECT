@@ -404,6 +404,37 @@ class AdviceComparator:
             self.retriever = retriever or gen.retriever
             self.conflict_detector = conflict_detector or gen.conflict_detector
 
+    @staticmethod
+    def _resolve_context_approved_only(
+        context: Dict[str, Any],
+        base_filter_approved_only: bool,
+    ) -> bool:
+        """Strictly parse boolean approval filter hints from context without weakening base policy.
+
+        Only strict Python bool values are accepted. Non-bool values (e.g. strings like
+        "false", integers, None, or containers) are rejected with a warning so invalid
+        inputs neither accidentally enable filtering via truthiness nor weaken an
+        already-enabled filter.
+        """
+        resolved = base_filter_approved_only is True
+        for key in ("filter_approved_only", "approved_only"):
+            if key not in context:
+                continue
+            raw_val = context[key]
+            if isinstance(raw_val, bool):
+                if raw_val is True:
+                    return True
+                # Explicit False in context never weakens base_filter_approved_only=True
+                return resolved
+            logger.warning(
+                "Ignoring invalid non-boolean value for context['%s'] (type=%s); "
+                "preserving filter_approved_only=%s.",
+                key,
+                type(raw_val).__name__,
+                resolved,
+            )
+        return resolved
+
     def compare_advice(
         self,
         advisor_1: AdvisorAdviceItem,
@@ -430,11 +461,14 @@ class AdviceComparator:
         7. Fails closed on tenant isolation (unassigned project_id) and approved-only gating.
         """
         cmp_id = comparison_id.strip() if comparison_id and comparison_id.strip() else f"CMP-{uuid.uuid4()}"
-        clean_project_id = project_id.strip() if project_id and project_id.strip() else None
+        clean_project_id = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
 
         # Resolve context hints
         resolved_jurisdiction = jurisdiction.strip() if jurisdiction and jurisdiction.strip() else None
         resolved_area = regulatory_area.strip() if regulatory_area and regulatory_area.strip() else None
+        resolved_filter_approved = filter_approved_only is True
+        tenant_only = False
+        resolved_tenant_id = None
 
         if context and isinstance(context, dict):
             if not resolved_jurisdiction:
@@ -445,13 +479,29 @@ class AdviceComparator:
                 area = context.get("regulatory_area")
                 if area and isinstance(area, str) and area.strip():
                     resolved_area = area.strip()
+            raw_tid = context.get("tenant_id")
+            if raw_tid and isinstance(raw_tid, str) and raw_tid.strip():
+                resolved_tenant_id = raw_tid.strip()
+            resolved_filter_approved = self._resolve_context_approved_only(
+                context=context,
+                base_filter_approved_only=resolved_filter_approved,
+            )
+            scope_val = str(context.get("scope") or "").strip().lower()
+            if (
+                scope_val in ("tenant_only", "project_only", "private_only")
+                or context.get("tenant_only") is True
+                or context.get("include_shared_approved") is False
+            ):
+                tenant_only = True
 
         req_ids = [r.strip() for r in requirement_ids if r and isinstance(r, str) and r.strip()] if requirement_ids else []
 
         logger.info(
-            "Executing Advice Comparison [%s] (project_id=%s, adv_1=%s, adv_2=%s, jur=%s, area=%s)",
+            "Executing Advice Comparison [%s] (project_id=%s, tenant_only=%s, approved_only=%s, adv_1=%s, adv_2=%s, jur=%s, area=%s)",
             cmp_id,
             clean_project_id,
+            tenant_only,
+            resolved_filter_approved,
             advisor_1.advice_id,
             advisor_2.advice_id,
             resolved_jurisdiction,
@@ -463,13 +513,18 @@ class AdviceComparator:
 
         # 2. Retrieve supporting regulatory evidence using combined query
         combined_query = f"{advisor_1.advice_text} {advisor_2.advice_text}".strip()
-        retrieved_chunks: List[RetrievalResult] = self.retriever.retrieve(
+        raw_retrieved: List[RetrievalResult] = self.retriever.retrieve(
             query=combined_query,
             top_k=top_k,
             jurisdiction=resolved_jurisdiction,
-            filter_approved_only=filter_approved_only,
+            filter_approved_only=resolved_filter_approved,
             project_id=clean_project_id,
+            tenant_only=tenant_only,
+            tenant_id=resolved_tenant_id,
         )
+        retrieved_chunks: List[RetrievalResult] = [
+            c for c in raw_retrieved if CitationBuilder.is_valid_provenance(c)
+        ]
 
         # 3. Build deterministic citations and provenance
         is_grounded = len(retrieved_chunks) > 0
@@ -492,7 +547,7 @@ class AdviceComparator:
         evidence_gaps = self._evaluate_evidence_gaps(
             query=combined_query,
             retrieved_chunks=retrieved_chunks,
-            filter_approved_only=filter_approved_only,
+            filter_approved_only=resolved_filter_approved,
             advisor_1=advisor_1,
             advisor_2=advisor_2,
         )

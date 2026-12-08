@@ -140,14 +140,16 @@ def execute_query(
                     )
             except HumanReviewPersistenceError as hr_exc:
                 logger.error(
-                    "Human Review Queue persistence failed for request [%s]: %s",
+                    "Human Review Queue persistence failed for request [%s] (project_id=%s): %s",
                     request_id,
+                    project_id,
                     hr_exc,
                 )
         logger.info(
-            "Query [%s] completed with status: %s (grounded=%s, citations=%d, conflicts=%d, workflow_status=%s)",
+            "Query [%s] completed with status: %s (project_id=%s, grounded=%s, citations=%d, conflicts=%d, workflow_status=%s)",
             request_id,
             response.status.value,
+            project_id,
             response.grounded,
             len(response.citations),
             len(response.conflicts),
@@ -155,7 +157,14 @@ def execute_query(
         )
         return response
     except Exception as e:
-        logger.exception("Unexpected error executing regulatory query [%s]: %s", request_id, e)
+        logger.exception(
+            "Unexpected error executing regulatory query [%s] (project_id=%s, jurisdiction=%s, filter_approved_only=%s): %s",
+            request_id,
+            project_id,
+            jurisdiction,
+            filter_approved_only,
+            e,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An internal server error occurred while processing the regulatory query.",

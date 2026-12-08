@@ -137,14 +137,19 @@ class GapHandler:
         except Exception:
             mode = "canonical"
 
+        root_dir = Path(__file__).resolve().parents[2]
         if mode == "canonical":
-            norm_path = Path("data/staging/fast_track/normalized_regulatory_records.json")
-            if not norm_path.exists():
-                norm_path = Path("data/staging/madhesh_handover/step4/normalized_regulatory_records.json")
-            if not norm_path.exists():
-                norm_path = Path("data/processed/normalized_regulatory_records.json")
+            rel_candidates = [
+                Path("data/staging/fast_track/normalized_regulatory_records.json"),
+                Path("data/staging/madhesh_handover/step4/normalized_regulatory_records.json"),
+                Path("data/processed/normalized_regulatory_records.json"),
+            ]
         else:
-            norm_path = Path("data/processed/normalized_regulatory_records.json")
+            rel_candidates = [Path("data/processed/normalized_regulatory_records.json")]
+
+        norm_path = next((p for p in rel_candidates if p.exists()), None)
+        if norm_path is None:
+            norm_path = next((root_dir / p for p in rel_candidates if (root_dir / p).exists()), rel_candidates[0])
 
         provisions = []
         if norm_path.exists():

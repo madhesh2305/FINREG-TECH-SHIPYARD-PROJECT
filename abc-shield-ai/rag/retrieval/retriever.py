@@ -6,10 +6,15 @@ Does NOT generate final LLM answers — returns evidence only.
 
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import logging
+import math
 from pydantic import BaseModel, Field
 
+from rag.ingestion.schemas import is_sme_approved
 from rag.retrieval.embeddings import EmbeddingManager
 from rag.retrieval.vector_store import ChromaVectorStore
+
+logger = logging.getLogger(__name__)
 
 # Project root calculation: rag/retrieval/retriever.py -> parents[2] is abc-shield-ai root
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +41,8 @@ class RetrievalResult(BaseModel):
     is_approved_for_rag: bool = Field(False, description="Whether record is approved authoritative evidence")
     authority_level: Optional[str] = Field(None, description="Authority level (A, B, C, D)")
     source_type: Optional[str] = Field(None, description="Source classification")
+    chunk_index: Optional[int] = Field(None, description="0-indexed position within parent record")
+    total_chunks: Optional[int] = Field(None, description="Total chunks derived from parent record")
     similarity_score: float = Field(..., description="Cosine similarity score (0.0 to 1.0)")
     distance: float = Field(..., description="Cosine distance metric")
     project_id: Optional[str] = Field(None, description="Project or tenant identifier")
@@ -87,37 +94,91 @@ class RegulatoryRetriever:
         return None
 
     @staticmethod
-    def _map_raw_results(raw_results: List[Dict[str, Any]]) -> List[RetrievalResult]:
+    def _safe_optional_str(value: Any) -> Optional[str]:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return None
+
+    @staticmethod
+    def _safe_str(value: Any, default: str = "") -> str:
+        if isinstance(value, str):
+            return value.strip()
+        return default
+
+    @staticmethod
+    def _safe_optional_int(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _safe_float(value: Any, default: float = 0.0) -> float:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            num = float(value)
+            return num if math.isfinite(num) else default
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _parse_approved_flag(meta: Dict[str, Any]) -> bool:
+        """Fail closed unless is_approved_for_rag is strictly boolean True AND validation_status is SME-approved."""
+        raw_approved = meta.get("is_approved_for_rag")
+        if not isinstance(raw_approved, bool) or raw_approved is not True:
+            return False
+        return is_sme_approved(meta.get("validation_status"))
+
+    @classmethod
+    def _map_raw_results(cls, raw_results: List[Dict[str, Any]]) -> List[RetrievalResult]:
         """Map raw vector store hits to typed RetrievalResult objects."""
         results: List[RetrievalResult] = []
-        for r in raw_results:
-            meta = r.get("metadata", {})
-            pid = meta.get("project_id") or None
-            tid = meta.get("tenant_id") or None
+        for r in raw_results or []:
+            if not isinstance(r, dict):
+                logger.warning("Skipping malformed retrieval hit of type %s", type(r).__name__)
+                continue
+            chunk_id = cls._safe_str(r.get("chunk_id"))
+            if not chunk_id:
+                logger.warning("Skipping retrieval hit missing valid chunk_id")
+                continue
+
+            raw_meta = r.get("metadata")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            pid = cls._safe_optional_str(meta.get("project_id"))
+            tid = cls._safe_optional_str(meta.get("tenant_id"))
             corpus_source = "TENANT_PRIVATE" if pid else "PUBLIC_SHARED"
+            raw_text = r.get("text")
+            safe_text = raw_text if isinstance(raw_text, str) else ("" if raw_text is None else str(raw_text))
+
             results.append(
                 RetrievalResult(
-                    chunk_id=r["chunk_id"],
-                    record_id=meta.get("record_id", ""),
-                    source_id=meta.get("source_id", ""),
-                    regulation=meta.get("regulation", ""),
-                    regulator=meta.get("regulator", ""),
-                    jurisdiction=meta.get("jurisdiction", ""),
-                    section_article=meta.get("section_article", ""),
-                    title=meta.get("title", ""),
-                    text=r["text"],
-                    text_type=meta.get("text_type", "requirement_paraphrase"),
-                    topic=meta.get("topic") or None,
-                    official_source=meta.get("official_source") or None,
-                    version_date=meta.get("version_date") or None,
-                    effective_date=meta.get("effective_date") or None,
-                    validation_status=meta.get("validation_status", "Candidate - Awaiting Approval"),
-                    validation_date=meta.get("validation_date") or None,
-                    is_approved_for_rag=bool(meta.get("is_approved_for_rag", False)),
-                    authority_level=meta.get("authority_level") or None,
-                    source_type=meta.get("source_type") or None,
-                    similarity_score=r.get("similarity_score", 0.0),
-                    distance=r.get("distance", 0.0),
+                    chunk_id=chunk_id,
+                    record_id=cls._safe_str(meta.get("record_id")),
+                    source_id=cls._safe_str(meta.get("source_id")),
+                    regulation=cls._safe_str(meta.get("regulation")),
+                    regulator=cls._safe_str(meta.get("regulator")),
+                    jurisdiction=cls._safe_str(meta.get("jurisdiction")),
+                    section_article=cls._safe_str(meta.get("section_article")),
+                    title=cls._safe_str(meta.get("title")),
+                    text=safe_text,
+                    text_type=cls._safe_str(meta.get("text_type"), "requirement_paraphrase") or "requirement_paraphrase",
+                    topic=cls._safe_optional_str(meta.get("topic")),
+                    official_source=cls._safe_optional_str(meta.get("official_source")),
+                    version_date=cls._safe_optional_str(meta.get("version_date")),
+                    effective_date=cls._safe_optional_str(meta.get("effective_date")),
+                    validation_status=cls._safe_str(meta.get("validation_status")),
+                    validation_date=cls._safe_optional_str(meta.get("validation_date")),
+                    is_approved_for_rag=cls._parse_approved_flag(meta),
+                    authority_level=cls._safe_optional_str(meta.get("authority_level")),
+                    source_type=cls._safe_optional_str(meta.get("source_type")),
+                    chunk_index=cls._safe_optional_int(meta.get("chunk_index")),
+                    total_chunks=cls._safe_optional_int(meta.get("total_chunks")),
+                    similarity_score=cls._safe_float(r.get("similarity_score"), 0.0),
+                    distance=cls._safe_float(r.get("distance"), 0.0),
                     project_id=pid,
                     tenant_id=tid,
                     corpus_source=corpus_source,
@@ -133,7 +194,11 @@ class RegulatoryRetriever:
     ) -> List[RetrievalResult]:
         """Apply defense-in-depth post-retrieval approval and jurisdiction checks."""
         if filter_approved_only:
-            results = [r for r in results if r.is_approved_for_rag is True]
+            results = [
+                r
+                for r in results
+                if (r.is_approved_for_rag is True) and is_sme_approved(r.validation_status)
+            ]
         if jurisdiction and jurisdiction.strip():
             jur_req = jurisdiction.strip().upper()
             if jur_req in ("EU", "EU-LEVEL"):
@@ -168,7 +233,7 @@ class RegulatoryRetriever:
         Returns:
             List of RetrievalResult objects representing retrieved evidence.
         """
-        if not query or not query.strip():
+        if not isinstance(query, str) or not query.strip():
             return []
 
         clean_query = query.strip()
@@ -182,11 +247,31 @@ class RegulatoryRetriever:
         except (ValueError, TypeError):
             safe_top_k = 5
 
+        clean_pid = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+        clean_tid = tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
+
+        # Fail closed when tenant-only scope is requested without a valid project_id
+        if tenant_only and not clean_pid:
+            logger.warning(
+                "Fail-closed retrieval: tenant_only=True requested without valid project_id (tenant_id=%s).",
+                clean_tid,
+            )
+            return []
+
         # 1. Generate query embedding
-        query_embedding = self.embedding_manager.embed_text(clean_query)
+        try:
+            query_embedding = self.embedding_manager.embed_text(clean_query)
+        except Exception as exc:
+            logger.exception(
+                "Query embedding generation failed (query_len=%d, project_id=%s, filter_approved_only=%s): %s",
+                len(clean_query),
+                clean_pid,
+                filter_approved_only,
+                exc,
+            )
+            raise
+
         pool_k = max(safe_top_k * 4, 25)
-        clean_pid = project_id.strip() if project_id and project_id.strip() else None
-        clean_tid = tenant_id.strip() if tenant_id and tenant_id.strip() else None
 
         if clean_pid:
             # 2a. Retrieve project-owned tenant documents strictly matching clean_pid
@@ -197,11 +282,21 @@ class RegulatoryRetriever:
                 project_id=clean_pid,
                 tenant_id=clean_tid,
             )
-            tenant_raw = tenant_store.query(
-                query_embedding=query_embedding,
-                top_k=pool_k,
-                where=tenant_where,
-            )
+            try:
+                tenant_raw = tenant_store.query(
+                    query_embedding=query_embedding,
+                    top_k=pool_k,
+                    where=tenant_where,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Tenant vector store query failed (project_id=%s, tenant_id=%s, tenant_only=%s): %s",
+                    clean_pid,
+                    clean_tid,
+                    tenant_only,
+                    exc,
+                )
+                raise
             tenant_results = [
                 r
                 for r in self._filter_jurisdiction_and_approval(
@@ -222,11 +317,20 @@ class RegulatoryRetriever:
                 jurisdiction=jurisdiction,
                 project_id=None,
             )
-            shared_raw = self.vector_store.query(
-                query_embedding=query_embedding,
-                top_k=pool_k,
-                where=shared_where,
-            )
+            try:
+                shared_raw = self.vector_store.query(
+                    query_embedding=query_embedding,
+                    top_k=pool_k,
+                    where=shared_where,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Shared vector store query failed (project_id=%s, jurisdiction=%s): %s",
+                    clean_pid,
+                    jurisdiction,
+                    exc,
+                )
+                raise
             shared_results = [
                 r
                 for r in self._filter_jurisdiction_and_approval(
@@ -234,7 +338,7 @@ class RegulatoryRetriever:
                     filter_approved_only=True,
                     jurisdiction=jurisdiction,
                 )
-                if (not r.project_id) and (r.is_approved_for_rag is True)
+                if (not r.project_id) and (r.is_approved_for_rag is True) and is_sme_approved(r.validation_status)
             ]
 
             by_chunk_id: Dict[str, RetrievalResult] = {r.chunk_id: r for r in shared_results}
@@ -249,11 +353,20 @@ class RegulatoryRetriever:
             jurisdiction=jurisdiction,
             project_id=None,
         )
-        raw_results = self.vector_store.query(
-            query_embedding=query_embedding,
-            top_k=pool_k,
-            where=public_where,
-        )
+        try:
+            raw_results = self.vector_store.query(
+                query_embedding=query_embedding,
+                top_k=pool_k,
+                where=public_where,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Public vector store query failed (jurisdiction=%s, filter_approved_only=%s): %s",
+                jurisdiction,
+                filter_approved_only,
+                exc,
+            )
+            raise
         results = [
             r
             for r in self._filter_jurisdiction_and_approval(

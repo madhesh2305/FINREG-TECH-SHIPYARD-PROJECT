@@ -72,15 +72,21 @@ def list_project_human_reviews(
     store: HumanReviewStore = Depends(get_human_review_store),
 ) -> List[HumanReviewItem]:
     """Retrieve persisted Human Review Queue items scoped to a single project."""
+    clean_pid = project_id.strip() if isinstance(project_id, str) else ""
+    if not clean_pid:
+        raise HTTPException(
+            status_code=422,
+            detail="project_id path parameter cannot be empty or whitespace.",
+        )
     try:
         return store.list_reviews(
-            project_id=project_id,
+            project_id=clean_pid,
             public_only=False,
             status=review_status,
             include_closed=include_closed,
         )
     except HumanReviewPersistenceError as exc:
-        logger.exception("Project human review list failed: %s", exc)
+        logger.exception("Project human review list failed (project_id=%s): %s", clean_pid, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to retrieve project Human Review Queue items.",

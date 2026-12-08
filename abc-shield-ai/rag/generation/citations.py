@@ -33,6 +33,7 @@ class ProvenanceRecord(BaseModel):
     jurisdiction: str = Field(..., description="Jurisdiction (UK, EU)")
     section_article: str = Field(..., description="Specific section or article reference")
     title: str = Field(..., description="Section / requirement title")
+    topic: Optional[str] = Field(None, description="Regulatory topic classification")
     official_source: Optional[str] = Field(None, description="Canonical official URL / link")
     version_date: Optional[str] = Field(None, description="Version or last updated timestamp")
     effective_date: Optional[str] = Field(None, description="Effective publication date")
@@ -41,6 +42,10 @@ class ProvenanceRecord(BaseModel):
     is_approved_for_rag: bool = Field(False, description="Authoritative RAG approval flag")
     chunk_id: str = Field(..., description="Specific chunk identifier (e.g. RR-UK-01-C01)")
     text_type: str = Field(..., description="Type of evidence text (e.g. requirement_paraphrase)")
+    authority_level: Optional[str] = Field(None, description="Authority level (A, B, C, D)")
+    source_type: Optional[str] = Field(None, description="Source classification")
+    chunk_index: Optional[int] = Field(None, description="0-indexed position within parent record")
+    total_chunks: Optional[int] = Field(None, description="Total chunks derived from parent record")
     similarity_score: Optional[float] = Field(None, description="Cosine similarity score from retrieval")
 
     @field_validator("chunk_id", "record_id", "source_id", "regulation", "section_article", "jurisdiction")
@@ -72,6 +77,10 @@ class Citation(BaseModel):
     validation_date: Optional[str] = Field(None, description="Date of validation / review")
     is_approved_for_rag: bool = Field(False, description="Approval flag")
     text_type: str = Field(..., description="Evidence text type")
+    authority_level: Optional[str] = Field(None, description="Authority level (A, B, C, D)")
+    source_type: Optional[str] = Field(None, description="Source classification")
+    chunk_index: Optional[int] = Field(None, description="0-indexed position within parent record")
+    total_chunks: Optional[int] = Field(None, description="Total chunks derived from parent record")
     formatted_citation: str = Field(
         ...,
         description="Human-readable citation string: [Chunk ID | Record ID | Regulation | Section]"
@@ -95,7 +104,7 @@ class Citation(BaseModel):
             record_id=chunk.record_id,
             source_id=chunk.source_id,
             regulation=chunk.regulation,
-            regulator=chunk.regulator,
+            regulator=chunk.regulator or None,
             jurisdiction=chunk.jurisdiction,
             section_article=chunk.section_article,
             title=chunk.title,
@@ -107,6 +116,10 @@ class Citation(BaseModel):
             validation_date=getattr(chunk, "validation_date", None),
             is_approved_for_rag=chunk.is_approved_for_rag,
             text_type=chunk.text_type,
+            authority_level=getattr(chunk, "authority_level", None),
+            source_type=getattr(chunk, "source_type", None),
+            chunk_index=getattr(chunk, "chunk_index", None),
+            total_chunks=getattr(chunk, "total_chunks", None),
             formatted_citation=formatted,
         )
 
@@ -120,6 +133,7 @@ class Citation(BaseModel):
             jurisdiction=self.jurisdiction,
             section_article=self.section_article,
             title=self.title,
+            topic=self.topic,
             official_source=self.official_source,
             version_date=self.version_date,
             effective_date=self.effective_date,
@@ -128,6 +142,10 @@ class Citation(BaseModel):
             is_approved_for_rag=self.is_approved_for_rag,
             chunk_id=self.chunk_id,
             text_type=self.text_type,
+            authority_level=self.authority_level,
+            source_type=self.source_type,
+            chunk_index=self.chunk_index,
+            total_chunks=self.total_chunks,
             similarity_score=similarity_score,
         )
 

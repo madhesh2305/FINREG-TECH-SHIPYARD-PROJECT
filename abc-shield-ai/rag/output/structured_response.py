@@ -34,17 +34,26 @@ class RetrievedEvidenceItem(BaseModel):
     record_id: str = Field(..., description="Parent regulatory record ID (e.g. RR-UK-01)")
     source_id: str = Field(..., description="Parent source register ID (e.g. UK-01)")
     regulation: str = Field(..., description="Regulation name")
+    regulator: Optional[str] = Field(None, description="Issuing regulator or authority")
+    jurisdiction: Optional[str] = Field(None, description="Jurisdiction (e.g. UK, EU)")
     section_article: str = Field(..., description="Section or article reference")
     title: str = Field(..., description="Section or requirement title")
+    topic: Optional[str] = Field(None, description="Regulatory topic classification")
     text: str = Field(..., description="Actual evidence text content from retrieved chunk")
+    text_type: Optional[str] = Field(None, description="Evidence text type")
     similarity_score: Optional[float] = Field(None, description="Cosine similarity score from retrieval")
     similarity: Optional[float] = Field(None, description="Convenience alias for similarity_score")
     distance: Optional[float] = Field(None, description="Cosine distance metric from vector store")
     validation_status: str = Field(..., description="Validation status (e.g. Candidate - Awaiting Approval)")
+    validation_date: Optional[str] = Field(None, description="Date of validation / review")
     is_approved_for_rag: bool = Field(False, description="Whether approved for authoritative RAG use")
     official_source: Optional[str] = Field(None, description="Canonical official URL / reference")
     version_date: Optional[str] = Field(None, description="Version or last updated timestamp")
     effective_date: Optional[str] = Field(None, description="Publication or effective date")
+    authority_level: Optional[str] = Field(None, description="Authority level (A, B, C, D)")
+    source_type: Optional[str] = Field(None, description="Source classification")
+    chunk_index: Optional[int] = Field(None, description="0-indexed position within parent record")
+    total_chunks: Optional[int] = Field(None, description="Total chunks derived from parent record")
     project_id: Optional[str] = Field(None, description="Project identifier when sourced from tenant corpus")
     tenant_id: Optional[str] = Field(None, description="Tenant identifier when attached to tenant corpus")
     corpus_source: str = Field("PUBLIC_SHARED", description="Corpus origin: 'PUBLIC_SHARED' or 'TENANT_PRIVATE'")
@@ -57,22 +66,35 @@ class RetrievedEvidenceItem(BaseModel):
         pid = getattr(chunk, "project_id", None) or None
         tid = getattr(chunk, "tenant_id", None) or None
         corpus_src = getattr(chunk, "corpus_source", None) or ("TENANT_PRIVATE" if pid else "PUBLIC_SHARED")
+        regulator = getattr(chunk, "regulator", None)
+        regulator_clean = regulator.strip() if isinstance(regulator, str) and regulator.strip() else None
+        jurisdiction = getattr(chunk, "jurisdiction", None)
+        jurisdiction_clean = jurisdiction.strip() if isinstance(jurisdiction, str) and jurisdiction.strip() else None
         return cls(
             chunk_id=chunk.chunk_id,
             record_id=chunk.record_id,
             source_id=chunk.source_id,
             regulation=chunk.regulation,
+            regulator=regulator_clean,
+            jurisdiction=jurisdiction_clean,
             section_article=chunk.section_article,
             title=chunk.title,
+            topic=getattr(chunk, "topic", None),
             text=chunk.text,
+            text_type=getattr(chunk, "text_type", None),
             similarity_score=sim,
             similarity=sim,
             distance=dist,
             validation_status=chunk.validation_status,
+            validation_date=getattr(chunk, "validation_date", None),
             is_approved_for_rag=chunk.is_approved_for_rag,
             official_source=chunk.official_source,
             version_date=chunk.version_date,
             effective_date=chunk.effective_date,
+            authority_level=getattr(chunk, "authority_level", None),
+            source_type=getattr(chunk, "source_type", None),
+            chunk_index=getattr(chunk, "chunk_index", None),
+            total_chunks=getattr(chunk, "total_chunks", None),
             project_id=pid,
             tenant_id=tid,
             corpus_source=corpus_src,
