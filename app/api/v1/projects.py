@@ -41,14 +41,59 @@ def _get_project_advisors(db: Session, project_id: int) -> List[str]:
             advisors.append(name)
     return advisors
 
+def _resolve_caller_project_access(
+    db: Session,
+    project: Project,
+    caller_user: Optional[User],
+) -> tuple[Optional[str], Optional[str]]:
+    if not caller_user:
+        return None, None
+    from app.models.advisor import AdvisorInvitation
+
+    member = (
+        db.query(ProjectMember)
+        .filter(
+            ProjectMember.project_id == project.project_id,
+            ProjectMember.user_id == caller_user.user_id,
+        )
+        .order_by(ProjectMember.project_member_id.desc())
+        .first()
+    )
+    if project.created_by == caller_user.user_id:
+        mem_status = "ACTIVE"
+    elif member is not None:
+        mem_status = member.member_status
+    else:
+        mem_status = None
+
+    inv_status = None
+    if caller_user.email:
+        inv = (
+            db.query(AdvisorInvitation)
+            .filter(
+                AdvisorInvitation.project_id == project.project_id,
+                AdvisorInvitation.advisor_email.ilike(caller_user.email.strip()),
+            )
+            .order_by(AdvisorInvitation.created_at.desc(), AdvisorInvitation.invitation_id.desc())
+            .first()
+        )
+        if inv is not None:
+            inv_status = inv.invitation_status
+    return mem_status, inv_status
+
+
 def _to_project_response(
     db: Session,
     project: Project,
     *,
     owner_name: Optional[str] = None,
     progress_override: Optional[int] = None,
+    caller_user: Optional[User] = None,
 ) -> ProjectResponse:
     resolved_owner = owner_name or (project.creator.full_name if project.creator else None)
+    caller_membership_status, caller_invitation_status = _resolve_caller_project_access(
+        db=db, project=project, caller_user=caller_user
+    )
     return ProjectResponse(
         project_id=project.project_id,
         project_name=project.project_name,
@@ -63,6 +108,8 @@ def _to_project_response(
         profile=project.profile,
         progress=progress_override if progress_override is not None else calculate_project_progress(db=db, project_id=project.project_id),
         assigned_advisors=_get_project_advisors(db=db, project_id=project.project_id),
+        membership_status=caller_membership_status,
+        invitation_status=caller_invitation_status,
     )
 
 
@@ -93,7 +140,7 @@ def get_projects(
     db: Session = Depends(get_db)
 ):
     projects = list_user_projects(db=db, user=current_user, status=status_filter, search=search)
-    return [_to_project_response(db, p) for p in projects]
+    return [_to_project_response(db, p, caller_user=current_user) for p in projects]
 
 @router.post(
     "",
@@ -108,7 +155,7 @@ def create_new_project(
     db: Session = Depends(get_db)
 ):
     project = create_project(db=db, request=request, creator=current_user)
-    return _to_project_response(db, project, owner_name=current_user.full_name, progress_override=0)
+    return _to_project_response(db, project, owner_name=current_user.full_name, progress_override=0, caller_user=current_user)
 
 from typing import List, Optional, Union
 
@@ -122,10 +169,11 @@ from typing import List, Optional, Union
 def get_project(
     projectId: Union[int, str],
     membership: ProjectMember = Depends(require_project_member),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     project = get_project_by_id(db=db, project_id=membership.project_id)
-    return _to_project_response(db, project)
+    return _to_project_response(db, project, caller_user=current_user)
 
 @router.patch(
     "/{projectId}",
@@ -142,7 +190,7 @@ def patch_project(
     db: Session = Depends(get_db)
 ):
     project = update_project(db=db, project_id=membership.project_id, request=request, actor=current_user)
-    return _to_project_response(db, project)
+    return _to_project_response(db, project, caller_user=current_user)
 
 @router.get(
     "/{projectId}/workflow",

@@ -64,6 +64,11 @@ class AuditEventResponse(BaseModel):
     def relatedProject(self) -> str:
         if self.project_code:
             return self.project_code
+        nv = self.new_values or {}
+        ov = self.old_values or {}
+        code_from_payload = nv.get("project_code") or ov.get("project_code")
+        if code_from_payload:
+            return str(code_from_payload)
         if self.project_id:
             return f"PRJ-{str(self.project_id).zfill(3)}"
         return "Platform System"

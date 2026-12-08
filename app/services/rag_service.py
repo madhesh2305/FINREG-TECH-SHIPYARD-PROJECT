@@ -3,6 +3,7 @@
 import base64
 import gzip
 import hashlib
+import ipaddress
 import json
 import time
 import uuid
@@ -10,7 +11,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 import httpx
 
 from app.core.config import settings
@@ -51,6 +52,23 @@ class RAGServiceClient:
     ):
         self.base_url = (base_url or settings.RAG_SERVICE_URL).rstrip("/")
         self.timeout = timeout or settings.RAG_SERVICE_TIMEOUT_SECONDS
+
+    def _is_loopback_target(self) -> bool:
+        """Return True when base_url targets localhost/loopback so service calls bypass external proxies."""
+        host = (urlparse(self.base_url).hostname or "").strip().lower()
+        if host == "localhost" or host.endswith(".localhost"):
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    def _build_http_client(self) -> httpx.Client:
+        """Create a narrowly scoped httpx.Client disabling env proxies strictly for loopback targets."""
+        return httpx.Client(
+            timeout=self.timeout,
+            trust_env=not self._is_loopback_target(),
+        )
 
     def _signed_request(
         self,
@@ -98,7 +116,7 @@ class RAGServiceClient:
 
         url = f"{self.base_url}{path}?{query_string}" if query_string else f"{self.base_url}{path}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._build_http_client() as client:
                 resp = client.request(
                     method=method_upper,
                     url=url,
@@ -318,7 +336,7 @@ class RAGServiceClient:
         )
         url = f"{self.base_url}{path}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._build_http_client() as client:
                 resp = client.post(url, content=body_bytes, headers=headers)
         except httpx.ConnectError as e:
             logger.error("RAG microservice unreachable on %s: %s", url, e)
@@ -554,7 +572,7 @@ class RAGServiceClient:
         """Query the remote RAG microservice health endpoint."""
         url = f"{self.base_url}/api/v1/health"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._build_http_client() as client:
                 resp = client.get(url)
                 if resp.status_code == 200:
                     data = resp.json()

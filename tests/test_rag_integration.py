@@ -481,3 +481,27 @@ def test_root_health_includes_rag(client: TestClient):
     assert "database" in data
     assert data["database"]["status"] == "connected"
     assert "rag_service" in data
+
+
+def test_rag_loopback_bypasses_env_proxy_without_disabling_external_proxies(monkeypatch):
+    """Ensure local AI/RAG calls (127.0.0.1/localhost) ignore HTTP_PROXY while external URLs preserve it."""
+    from app.services.rag_service import RAGServiceClient
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    local_client = RAGServiceClient(base_url="http://127.0.0.1:8001", timeout=5.0)
+    assert local_client._is_loopback_target() is True
+    with local_client._build_http_client() as hc:
+        assert hc._trust_env is False
+        assert len(hc._mounts) == 0
+
+    localhost_client = RAGServiceClient(base_url="http://localhost:8001", timeout=5.0)
+    assert localhost_client._is_loopback_target() is True
+    with localhost_client._build_http_client() as hc:
+        assert hc._trust_env is False
+
+    external_client = RAGServiceClient(base_url="https://ai.example.com", timeout=5.0)
+    assert external_client._is_loopback_target() is False
+    with external_client._build_http_client() as hc:
+        assert hc._trust_env is True

@@ -90,6 +90,8 @@ class ProjectResponse(BaseModel):
     profile: Optional[ProjectProfileResponse] = None
     progress: int = 0
     assigned_advisors: Optional[List[str]] = Field(default_factory=list)
+    membership_status: Optional[str] = None
+    invitation_status: Optional[str] = None
 
     @computed_field
     @property
