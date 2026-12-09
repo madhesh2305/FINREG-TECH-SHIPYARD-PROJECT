@@ -137,7 +137,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled server error: %s", str(exc))
+    from app.db.session import sanitize_db_error
+    logger.exception("Unhandled server error: %s", sanitize_db_error(exc))
     headers = {}
     origin = request.headers.get("origin")
     if origin and ("*" in settings.CORS_ORIGINS or origin in settings.CORS_ORIGINS):
@@ -171,14 +172,29 @@ def api_root():
 # Health check with real database and RAG microservice connectivity validation
 @app.get("/health", tags=["Health"], summary="System Health Check")
 def health_check():
+    from urllib.parse import unquote
+    from sqlalchemy.engine import make_url
+    from app.db.session import sanitize_db_error
+
     db_status = "connected"
+    dialect_name = "postgresql"
+    database_name = None
+    try:
+        parsed = make_url(settings.DATABASE_URL)
+        dialect_name = parsed.get_backend_name()
+        if parsed.database:
+            database_name = unquote(parsed.database)
+    except Exception:
+        pass
+
     try:
         from app.db.session import engine
         from sqlalchemy import text
+        dialect_name = getattr(getattr(engine, "dialect", None), "name", dialect_name)
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception as e:
-        db_status = f"unreachable: {str(e)}"
+        db_status = f"unreachable: {sanitize_db_error(e)}"
 
     rag_health = {"status": "unreachable"}
     try:
@@ -194,10 +210,11 @@ def health_check():
         "environment": settings.ENVIRONMENT,
         "version": "0.4.0",
         "database": {
-            "dialect": "postgresql",
-            "status": db_status
+            "dialect": dialect_name,
+            "database_name": database_name,
+            "status": db_status,
         },
-        "rag_service": rag_health
+        "rag_service": rag_health,
     }
 
 # Include API v1 Router

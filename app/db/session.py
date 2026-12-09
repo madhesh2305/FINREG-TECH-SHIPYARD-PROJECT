@@ -1,10 +1,37 @@
 import os
+import re
 from typing import Generator
 from urllib.parse import unquote
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, Session
 from app.core.config import settings
+
+_DSN_CREDENTIAL_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@'\"]+:)([^@\s/'\"]+)(@)"
+)
+_KV_PASSWORD_RE = re.compile(r"(?i)(\bpassword\s*=\s*)([^\s,;'\"]+)")
+
+
+def redact_db_url(raw_url: str) -> str:
+    """Return a safe database URL with any embedded password masked."""
+    if not raw_url:
+        return ""
+    try:
+        parsed = make_url(raw_url)
+        if parsed.database and "%20" in parsed.database:
+            parsed = parsed.set(database=unquote(parsed.database))
+        return parsed.render_as_string(hide_password=True)
+    except Exception:
+        return _DSN_CREDENTIAL_RE.sub(r"\1***\3", str(raw_url))
+
+
+def sanitize_db_error(err_or_msg: object) -> str:
+    """Scrub embedded DSN or key=value database passwords from exception messages."""
+    msg = str(err_or_msg or "")
+    msg = _DSN_CREDENTIAL_RE.sub(r"\1***\3", msg)
+    msg = _KV_PASSWORD_RE.sub(r"\1***", msg)
+    return msg
 
 SCHEMAS = [
     "identity",
@@ -54,9 +81,14 @@ def create_db_engine():
                 pass
             return engine
         except Exception as e:
+            safe_err = sanitize_db_error(e)
+            safe_url = redact_db_url(url)
             # Check if explicit SQLite fallback is requested via environment
             if os.getenv("ALLOW_SQLITE_FALLBACK", "false").lower() == "true":
-                print(f"[DB Warning] Could not connect to PostgreSQL ({e}). Using SQLite fallback per ALLOW_SQLITE_FALLBACK=true.")
+                print(
+                    f"[DB Warning] Could not connect to PostgreSQL ({safe_err}). "
+                    "Using SQLite fallback per ALLOW_SQLITE_FALLBACK=true."
+                )
                 engine = create_engine(
                     settings.SQLITE_FALLBACK_URL,
                     connect_args={"check_same_thread": False}
@@ -73,8 +105,8 @@ def create_db_engine():
                 return engine
             else:
                 raise RuntimeError(
-                    f"FATAL: PostgreSQL connection failed for '{url}'. "
-                    f"Error: {e}. Silent SQLite fallback is strictly disabled to guarantee data persistence."
+                    f"FATAL: PostgreSQL connection failed for '{safe_url}'. "
+                    f"Error: {safe_err}. Silent SQLite fallback is strictly disabled to guarantee data persistence."
                 )
 
 engine = create_db_engine()
