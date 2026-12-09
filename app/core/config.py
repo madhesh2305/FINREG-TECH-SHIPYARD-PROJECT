@@ -49,7 +49,7 @@ class Settings(BaseSettings):
 
     # AI/RAG Microservice Integration & Internal Service Security
     RAG_SERVICE_URL: str = "http://127.0.0.1:8001"
-    RAG_SERVICE_TIMEOUT_SECONDS: float = 35.0
+    RAG_SERVICE_TIMEOUT_SECONDS: float = 120.0
     RAG_REQUIRE_SERVICE_AUTH: bool = True
     RAG_INTERNAL_SERVICE_ID: str = "finreg-backend-gateway"
     RAG_INTERNAL_KEY_ID: str = "k1"
